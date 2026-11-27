@@ -2,6 +2,20 @@
 
 Decisions made without asking (Misha: "use your judgment and decide yourself"), with the reason. Newest first.
 
+## Unreleased: live transcript through OpenRouter
+
+- Cut segments in Bosun with a level detector instead of streaming: OpenRouter's speech-to-text endpoint takes a
+  whole file per request. A frame is speech when it is about 10 dB over the quietest moment of the last 5 s, so
+  steady noise is never sent and nothing is paid for silence. Segments shorter than 0.3 s of speech are dropped,
+  which also keeps models from making up text from noise.
+- Cap a segment at 15 s, cut at the quietest moment of its last 2 s, so a monologue still flows as finals.
+- Send the WAV as base64 in JSON (`input_audio`), not multipart, and ask for `verbose_json` with word times. A model
+  that refuses `verbose_json` is asked again without it, rather than stopping the transcript.
+- Run up to 3 requests at once and release finals strictly in segment order. One slow answer holds back the ones
+  after it rather than reordering the text the agent sees.
+- Treat 404 as fatal: with zero retention asked for, OpenRouter answers 404 when no endpoint qualifies, and
+  retrying would not change that.
+
 ## 0.28.2 (2026-11-27) — access to the installation ElevenLabs key
 
 - Use an explicit operator-owned environment map for tenant overrides. Each entry takes precedence over the

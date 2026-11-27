@@ -226,6 +226,12 @@ and trial plans and otherwise reports a `warning`, which appears in status
 **Cost cap.** Minutes are counted per tenant and local day in `BROWSER_DATA/live-transcript-usage.json`
 (`LIVE_TRANSCRIPT_DAILY_MIN`, 180). The money cap is ElevenLabs' own (dashboard).
 
+**OpenRouter backend.** With `OPENROUTER_API_KEY` (and no ElevenLabs key, or `LIVE_TRANSCRIPT_BACKEND=openrouter`)
+`src/meetings/transcript-openrouter.mjs` replaces the realtime socket with the same interface: a level detector in
+Bosun cuts the PCM into segments at pauses (at most 15 s), each is POSTed as a WAV file, and the answers become finals
+in segment order (up to 3 requests at once, no partials). Zero retention is asked for as an OpenRouter routing
+preference (`provider.zdr`); minutes count only the segments sent. The money cap is OpenRouter's key limit.
+
 **Speaking.** `meeting_speak` splits text into pieces (sentences; a long first sentence at its first comma; later
 ones grouped up to 160 characters), synthesizes the first, and starts one ffmpeg player on stdin while unmuting in
 parallel; the remaining pieces are synthesized and written into the same player while it plays. A local Supertonic on

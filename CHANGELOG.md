@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### New (opt-in)
+
+- The live transcript can run through OpenRouter's speech-to-text endpoint instead of ElevenLabs' realtime
+  socket. Set `OPENROUTER_API_KEY` (used when `ELEVENLABS_API_KEY` is not set) or choose explicitly with
+  `LIVE_TRANSCRIPT_BACKEND=elevenlabs|openrouter`. `OPENROUTER_STT_MODEL` defaults to `elevenlabs/scribe-v2`.
+  Bosun cuts the meeting audio into segments at pauses (`vad_silence_s`, at most 15 s each), sends each with speech
+  in it as a WAV file, and emits the texts as finals in the order they were said, on the same
+  `bosun:meeting-transcript` events, meeting channel and `meeting_transcript`. There are no partials. Measured
+  with English and Ukrainian speech: a final 1.2–1.4 s after the speaker stops.
+- Bosun asks OpenRouter for zero data retention (`provider.zdr`; `OPENROUTER_STT_ZDR=0` turns it off).
+  `meeting_status.live_transcript` reports `backend`, `zero_retention` and `request_s`. 429 and 5xx answers are
+  retried; 400, 401, 402, 403 and 404 stop the transcript with the reason. Sandboxed tenants reach OpenRouter
+  through the worker's provider relay, like ElevenLabs.
+
 ## 0.29.0 (2026-12-01)
 
 ### New (opt-in): secret stores
