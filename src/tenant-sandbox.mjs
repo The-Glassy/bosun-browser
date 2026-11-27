@@ -129,7 +129,7 @@ async function hostRelays(cfg, tenant, dir, cleanup, stores) {
       egress: egress ? { server: egress.server } : null });
   }
   const elevenLabsUrl = elevenLabsAllowed(cfg, tenant) ? cfg.elevenlabs?.baseUrl : null;
-  for (const [service, url] of [['tts', cfg.ttsUrl], ['elevenlabs', elevenLabsUrl]]) {
+  for (const [service, url] of [['tts', cfg.ttsUrl], ['elevenlabs', elevenLabsUrl], ['openrouter', cfg.openrouter?.baseUrl]]) {
     if (!cfg.features.meetings || !url) continue;
     const target = new URL(url);
     const destination = { host: target.hostname.replace(/^\[|\]$/g, ''), port: Number(target.port || (target.protocol === 'https:' ? 443 : 80)) };
