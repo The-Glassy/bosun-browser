@@ -973,8 +973,8 @@ cannot open it, so fetch it with `recording_get`.
 **Mode 2, participant.** `meeting_join { url, live_transcript: true }` and the speaking tools: the agent hears the
 call as text while people speak, and can speak, mute and unmute, raise a hand, answer on the meeting channel and speak
 speculatively (see [Live transcript and speaking](#live-transcript-and-speaking)). It needs
-`ELEVENLABS_API_KEY` (Scribe realtime) or `OPENROUTER_API_KEY` for the live transcript; the Supertonic voice speaks
-without a key, only the live transcript does not work without one. When to speak is always the agent's call: Bosun only provides the
+`ELEVENLABS_API_KEY` (Scribe realtime) or `OPENROUTER_API_KEY` for the live transcript; the Supertonic voice
+speaks without a key, only the live transcript does not work without one. When to speak is always the agent's call: Bosun only provides the
 mechanism. The recording is made in this mode too.
 
 | Tool | Mode 1 (notetaker) | Mode 2 (participant) |
@@ -1354,8 +1354,8 @@ access, or `OPENROUTER_API_KEY`: see *Live transcript through OpenRouter* below 
 - **Drops:** a dropped connection is opened again (with growing pauses, 8 tries in a row at most); up to 20 s of
   audio meanwhile is kept and sent once it's back, with the last words as context. A wrong key, a used-up quota or
   unaccepted terms stop it (`reason: error`).
-- `meeting_status` → `live_transcript { state, backend, zero_retention, segments, streamed_min, today_min, daily_cap_min,
-  final_lag_s }`.
+- `meeting_status` → `live_transcript { state, backend, zero_retention, segments, streamed_min, today_min,
+  daily_cap_min, final_lag_s }`.
 
 **Live transcript through OpenRouter** (`OPENROUTER_API_KEY`; chosen when `ELEVENLABS_API_KEY` is not set, or with
 `LIVE_TRANSCRIPT_BACKEND=openrouter`). Same events, `meeting_transcript`, consent, cap and opt-out as above; what
@@ -1380,10 +1380,10 @@ differs:
   `openai/whisper-1` is refused (checked 2026-11-27). `zero_retention` in `meeting_status` is `true` once a request was
   answered with it on (it reflects OpenRouter's routing promise, not a confirmation from the provider);
   `OPENROUTER_STT_ZDR=0` turns the preference off (`false`).
-- **Errors:** 429, 408, 5xx and failed connections are tried again (growing pauses from 1 s, 6 tries; a 429's `Retry-After`
-  is followed); 400, 401, 402 (credits used up), 403 and 404 stop the transcript (`reason: error`) while the meeting
-  and the recording go on. If OpenRouter falls more than 60 s of speech behind, the oldest waiting segment is dropped
-  (`dropped_min`, a warning).
+- **Errors:** 429, 408, 5xx and failed connections are tried again (growing pauses from 1 s, 6 tries; a 429's
+  `Retry-After` is followed); 400, 401, 402 (credits used up), 403 and 404 stop the transcript (`reason: error`) while
+  the meeting and the recording go on. If OpenRouter falls more than 60 s of speech behind, the oldest waiting segment
+  is dropped (`dropped_min`, a warning).
 - **Cost and cap:** `elevenlabs/scribe-v2` cost about $0.22 per hour of audio sent (OpenRouter's reported `usage.cost`,
   2026-11-27). The daily cap (`LIVE_TRANSCRIPT_DAILY_MIN`) counts the seconds of segments sent, so pauses are free.
   A segment that no longer fits under the cap is not sent, and the transcript stops (`daily-cap`).

@@ -13,10 +13,11 @@
 // (HTTP 404) if there is none for the model; status() reports it applied once a request was answered with it on.
 //
 // Segments: a pause of vad_silence_s ends one (a 20 ms frame is speech when its level after an 80 Hz high-pass is
-// well above the quietest frame of the last few seconds, the noise floor: steady hum, music or noise is not speech); one longer than MAX_SEGMENT_SEC is cut at its quietest moment near that length, so a
-// long monologue still comes as finals. A segment with less than MIN_SPEECH_SEC of speech in it is never sent (no
-// silence is paid for, and no text is made up from it). Up to CONCURRENCY requests run at once; finals come in the
-// order of their segments all the same. 429, 408 and 5xx answers (and a connection that fails) are tried again with
+// well above the quietest frame of the last few seconds, the noise floor: steady hum, music or noise is not speech);
+// one longer than MAX_SEGMENT_SEC is cut at its quietest moment near that length, so a long monologue still comes as
+// finals. A segment with less than MIN_SPEECH_SEC of speech in it is never sent (no silence is paid for, and no text
+// is made up from it). Up to CONCURRENCY requests run at once; finals come in the order of their segments all the
+// same. 429, 408 and 5xx answers (and a connection that fails) are tried again with
 // a growing pause; an answer that another request would get the same (400, 401, 402, 403, 404) stops the transcript.
 //
 // Times (start_s, end_s) are seconds of meeting audio since the transcript started, from the words' times when the
