@@ -12,6 +12,7 @@ export const DEFAULT_MEETING_ANNOUNCE = 'chat';
 export const DEFAULT_MEETING_OPTOUT = 'on';
 export const LEAVE_TIMER_MIN_SEC = 5;
 export const LEAVE_TIMER_MAX_SEC = 3600;
+export const TURN_MAX_REOPENS_LIMIT = 32;
 
 function int(env, name, def, min, max) {
   const raw = env[name];
@@ -94,6 +95,7 @@ export function loadConfig(env = process.env) {
     meetingOwner: (env.MEETING_OWNER || '').trim().slice(0, 60) || null,
     meetingAloneLeaveSec: int(env, 'MEETING_ALONE_LEAVE_SEC', null, LEAVE_TIMER_MIN_SEC, LEAVE_TIMER_MAX_SEC),
     meetingFirstJoinerWaitSec: int(env, 'MEETING_FIRST_JOINER_WAIT_SEC', null, LEAVE_TIMER_MIN_SEC, LEAVE_TIMER_MAX_SEC),
+    meetingTurnMaxReopens: int(env, 'MEETING_TURN_MAX_REOPENS', null, 0, TURN_MAX_REOPENS_LIMIT),
     recordingRetentionDays: int(env, 'RECORDING_RETENTION_DAYS', 30, 1, 3650), // meeting recordings are deleted after this
     meetingVideoLimit: int(env, 'MEETING_VIDEO_LIMIT', 1, 0, 1000),
     meetingVideoMinFreeGb: int(env, 'MEETING_VIDEO_MIN_FREE_GB', 2, 0, 100000),

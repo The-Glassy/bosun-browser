@@ -161,6 +161,7 @@ for host requirements, egress, and the `bosun migrate-data` command.
 | `MEETING_OWNER` | – | name included in the built-in notice as the notetaker's owner |
 | `MEETING_ALONE_LEAVE_SEC` | `30` | seconds alone after everyone else has left (5–3600) |
 | `MEETING_FIRST_JOINER_WAIT_SEC` | `120` | seconds alone waiting for the first participant (5–3600) |
+| `MEETING_TURN_MAX_REOPENS` | `3` | maximum reopens of one live transcript turn (0–32, 0 disables reopening). Tenant override `turn_max_reopens` |
 | `ELEVENLABS_API_KEY` | – | ElevenLabs key: the live meeting transcript (`meeting_join` `live_transcript`) and the `elevenlabs` voice of `meeting_speak`; unset: both refused. Kept in the service only (removed from its environment at start) |
 | `ELEVENLABS_TENANTS` | unset (all tenants) | Comma-separated tenant IDs allowed to use the installation key. An explicitly empty value allows none by default. See [ElevenLabs access per tenant](#elevenlabs-access-per-tenant). |
 | `ELEVENLABS_TENANT_OVERRIDES` | unset | Operator-only tenant settings, e.g. `glassy=1,junga=0`. Each explicit `0` or `1` takes precedence over `ELEVENLABS_TENANTS` for that tenant. |
@@ -1295,8 +1296,9 @@ once the announcement is out.
 - **Incoming:** transcript finals arrive as `channels/incoming`:
   - `messageId` `<meeting>:<seq>`, `threadId` the meeting.
   - `author` is the speaker when known, else "Meeting".
-  - `metadata` `{meeting_id, platform, seq, start_s, end_s, final, lang, speaker, speakers}`, and on finals
-    `turn_seq` and `addressed` (whether the text names the agent, see [Group calls](#group-calls)), tags
+  - `metadata` `{meeting_id, platform, seq, start_s, end_s, final, lang, speaker, speakers}`. A human final
+    carries `turn_seq`, `addressed` (whether the turn names the agent, see [Group calls](#group-calls)), and the
+    [turn revision fields](#meeting-turn-revisions). Transcript tags are
     `bosun:meeting-transcript` and `bosun:meeting=<id>`.
   - With `agent_partials: true`, partial text comes too, tagged `bosun:partial`, at most every
     `agent_partials_interval_s` (1.5 s), so the agent can prepare.
@@ -1360,12 +1362,26 @@ a sentence. In 0.17.0 the agent answered that fragment, and what the speaker add
   is said all the same, and the agent decides whether to stop (`meeting_stop_speaking`) or go on. `last_turn_seq` is
   the seq of that last turn, so an agent can tell when it is answering an older one.
 
-**Still thinking (0.17.1).** When the speaker goes on after their turn went to the agent but before the agent answered
-it (no publish and no `meeting_speak` for it yet), within `turn_extend_s` (default 20 s; 0 turns this off):
-- **At once:** the channel gets a message tagged `bosun:meeting-turn-extended`, author `bosun`, metadata `{turn_seq,
-  turn_text, text_so_far, speaker}`. Without the channel it comes as the live event `bosun:meeting-turn-extended`.
-- **The turn is reopened:** it is held again with what the speaker adds. When they are done it comes again as one
-  merged final: `extends_turn` names the old turn, and `merged_seqs` covers both parts.
+### Meeting turn revisions
+
+An unanswered turn can reopen when the same speaker continues within `turn_extend_s` seconds of its latest revision
+(default 20, 0 disables reopening). In 0.28.3, a turn can reopen at most `turn_max_reopens` times (default 3).
+Set `MEETING_TURN_MAX_REOPENS` at installation or `turn_max_reopens` via `speech_settings_set` for a tenant.
+The range is 0–32, and 0 disables reopening. An attempt counts even if no new speech was finalized. After the
+last allowed reopen resolves, the next stretch of speech starts a new turn.
+
+- **Reopen notice.** The channel sends `bosun:meeting-turn-extended` with `turn_id`, the pending `revision`,
+  the previous `turn_seq`, `reopen_attempt` (starting at 1), and `speaker` when known. Without a channel this comes
+  as a live event. The notice contains no transcript. The old `turn_text` and `text_so_far` fields were removed.
+- **Transcript finals.** `turn_id` is the first revision's message ID and stays the same across revisions.
+  `revision` starts at 1 and increases on each finalized extension. `supersedes` is the previous revision's
+  `messageId`, or `null` on revision 1. `extends_turn` still holds the previous revision's numeric `turn_seq`,
+  and `merged_seqs` still lists all the segments through this revision.
+- **Channel text.** With `text_mode: "full"` (revision 1), store the content as the turn's initial text.
+  With `text_mode: "append"`, concatenate the content verbatim to the text of the revision named by
+  `supersedes`. The new content includes the separating space. Fields such as `addressed` and the time range
+  describe the complete revision. A reopen with no new final sends `bosun:meeting-turn-restored` with the
+  existing revision and the same `reopen_attempt`. That revision can be answered again.
 - **Publishes for the old turn:** with `superseded_publish: "drop"` (default) they are not said. The acknowledgement
   is `delivered: false, dropped: true, reason: "superseded_by_new_speech"`, so a host counts it as not delivered.
   With `"speak"` they are said, with `superseded_by_new_speech: true`.
@@ -1374,8 +1390,17 @@ it (no publish and no `meeting_speak` for it yet), within `turn_extend_s` (defau
 - **Acknowledgement:** an acknowledgement still waiting for the old turn (`ack_delay_ms`) is not played, and the
   merged turn gets its own. A clip that already played can't be taken back, so the merged turn's clip then waits out
   `ack_cooldown_s` as usual.
-- **Not reopened:** a turn the agent has answered (its answer may be playing, and barge-in handles that), a turn of
-  someone else, and a turn whose transcript was deleted.
+Hosts should materialize one complete transcript per logical turn before selecting context or scheduling a wake.
+Keep independent state per tenant and meeting, keyed by `turn_id`. Check the speaker when both events identify
+one. Repeated `messageId` values are idempotent. An older revision cannot replace a newer one. If an append arrives
+before its base, buffer it until that base arrives or reconstruct it from `meeting_transcript` using the ordered
+`merged_seqs`. Treat reopen and restore messages as control signals. Use `reopen_attempt` to match them and ignore
+a delayed reopen whose revision has already arrived or whose attempt has already been restored.
+
+Chronicle consumers can retain every revision and reconstruct the text of each from the append chain.
+`transcript_events: "always"` also supplies complete revisions on the push-event lane for a separate archive.
+Hosts using both lanes can route those full events to history so the model receives one transcript. Recording and
+`meeting_transcript` still preserve the original audio and individual finalized segments.
 
 **Drafts: removed in 0.19.0.** `meeting_draft` and the settings `draft_enabled` / `draft_max_new_words` (0.18.0)
 are gone: in a live test the draft fired once, too early, and gave nothing speculative speech doesn't. Setting

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.28.3
+
+### Meeting channel changes and host upgrade
+
+- `bosun:meeting-turn-extended` is now a compact control message with `turn_id`, the pending `revision`,
+  `turn_seq`, `reopen_attempt` and speaker. It drops the quoted transcript, `turn_text` and `text_so_far`.
+  If nothing new is committed, `bosun:meeting-turn-restored` makes the existing revision answerable again.
+- **Channel payload change.** The first final sends the full text. Later finals carry only the text to append.
+  Use `turn_id`, `revision`, `supersedes` and `text_mode` to keep one complete turn in the model's context.
+  `turn_seq`, `extends_turn` and `merged_seqs` retain their meanings. See the
+  [meeting channel contract](README.md#meeting-turn-revisions) for replay and archive handling.
+- A turn can reopen at most three times by default, including attempts without a new final. Set
+  `MEETING_TURN_MAX_REOPENS` at installation or `turn_max_reopens` per tenant (0–32, 0 disables reopening).
+  The existing `turn_extend_s` still limits the pause before each reopen.
+- Replayed and late segments no longer trigger a second delivery or reopen. Recordings and
+  `meeting_transcript` retain full source history, and complete transcript revisions remain available on
+  the live event lane with `transcript_events: "always"`.
+
 ## 0.28.2 (2026-11-27)
 
 ### Per-tenant ElevenLabs access

@@ -446,17 +446,20 @@ in a sentence is a final; the agent answers it; the rest arrives while she speak
   - that turn is not answered (`answeredSeq`: set by a publish that is said, and by `meeting_speak`);
   - nothing but an acknowledgement is playing;
   - it was delivered within `turn_extend_s`;
-  - it was not reopened before;
+  - the logical turn has reopen attempts left (`turn_max_reopens`, 3 by default);
   - nothing is held now;
   - the speaker is the same, or unknown;
   - its text was not forgotten since (`gen`).
 - **What happens:**
-  - The last turn's finals (`seg.parts` of a merged turn) seed a new hold (`extends`), which waits as for a partial
+  - The new hold retains a reference to the previous revision and collects new finals. It waits as for a partial
     during a hold.
-  - The agent gets a `turn-extended` message (channel) or live event.
+  - The agent gets a compact `turn-extended` signal (channel or live event).
   - A pending acknowledgement is cancelled and its cooldown released.
-- **Delivery:** `flushHold` delivers the reopened turn as a merged final with `extends_turn`. If nothing new was
-  committed, it delivers the same turn again and takes it off the reopened list, so it can be answered.
+- **Delivery:** `flushHold` assembles the merged final for acknowledgements and live transcript events. On the
+  channel only the first revision carries the full text. Later revisions carry the append text plus
+  `turn_id`, `revision`, `supersedes`, `extends_turn` and `merged_seqs`. If nothing new was committed,
+  `turn-restored` clears the publish block for the existing revision. See the
+  [meeting turn revision contract](../README.md#meeting-turn-revisions) for host and archive handling.
 - **Publishes:** a publish belongs to `turn_seq` (named, or the last delivered turn when it came). If that turn was
   reopened, `superseded_publish: "drop"` answers `{delivered: false, dropped: true, reason}` without speaking.
   - `delivered: false` with no `messageId`: agent-framework 0.24's `publishReceiptOutcome` then reports the publish as
@@ -465,7 +468,7 @@ in a sentence is a final; the agent answers it; the rest arrives while she speak
   `messageId` of a receipt. `superseded_by_new_speech`, `turn_seq` and `dropped` don't reach the agent through it:
   - A dropped publish shows up as "reported delivered:false".
   - The messages Glassy actually sees are the channel messages: `bosun:meeting-turn-extended`,
-    `bosun:meeting-interrupted`, and the merged final with `extends_turn`.
+    `bosun:meeting-interrupted`, and the final with `extends_turn`.
   - Surfacing the receipt's fields to the agent would be a host change.
 
 **Codex round 3 fixes.**
