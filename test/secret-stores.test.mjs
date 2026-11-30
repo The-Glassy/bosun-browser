@@ -124,6 +124,25 @@ test('openbao store (KV v2): read, field, create-only and overwrite under check-
   await assert.rejects(s.read('tenants/acme/github', 'password'), (e) => code('UNAVAILABLE')(e) && /cannot be reached/.test(e.message));
 });
 
+test('openbao store: token_file is read for every request, so a renewed short-lived token takes over', async (t) => {
+  const dir = tmp(t);
+  const bao = await startFakeOpenBao();
+  t.after(() => bao.close());
+  bao.token('agent-token-0001', { read: /^bosun\// });
+  bao.put('bosun/site', { value: CANARY });
+  const file = tokenFile(dir, 'sink', 'agent-token-0001');
+  const s = createStore('bao', { type: 'openbao', address: bao.address, token_file: file, read_only: true }, { isLoopbackHost });
+  assert.equal((await s.read('bosun/site')).toString(), CANARY);
+  // An OpenBao Agent renders the next token into the same sink and the old one expires.
+  bao.token('agent-token-0002', { read: /^bosun\// });
+  bao.revoke('agent-token-0001');
+  fs.writeFileSync(file, 'agent-token-0002\n');
+  assert.equal((await s.read('bosun/site')).toString(), CANARY);
+  assert.equal(bao.requests.at(-1).token, 'agent-token-0002');
+  fs.writeFileSync(file, '');
+  await assert.rejects(s.read('bosun/site'), code('UNAVAILABLE'), 'an empty sink is reported, not a stale token reused');
+});
+
 test('openbao store: a wrapping token is unwrapped once and never reused; KV v1; configuration checks', async (t) => {
   const dir = tmp(t);
   const bao = await startFakeOpenBao({ kv: 1 });

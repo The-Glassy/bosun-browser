@@ -61,6 +61,7 @@ export async function startFakeOpenBao({ mount = 'secret', kv = 2 } = {}) {
     address: `http://127.0.0.1:${server.address().port}`, entries, requests,
     put(p, data) { entries.set(p, { data, version: (entries.get(p)?.version ?? 0) + 1 }); },
     token(token, { read = /^/, write = /^/ } = {}) { tokens.set(token, { read, write }); return token; },
+    revoke(token) { tokens.delete(token); },
     wrap(wrapping, token, creationPath = 'auth/token/create') { wraps.set(wrapping, { token, creationPath }); return wrapping; },
     set down(v) { down = v; }, set redirect(v) { redirect = v; },
     close: () => new Promise((r) => { server.close(() => r()); server.closeAllConnections?.(); }),

@@ -205,12 +205,17 @@ function openbaoStore(name, cfg, { isLoopbackHost }) {
     fail('UNAVAILABLE', `${what} answered HTTP ${status}`);
   };
 
-  let tokenP = null;
-  const token = () => (tokenP ??= (async () => {
+  const readTokenFile = () => {
     let raw;
     try { raw = fs.readFileSync(tokenFile, 'utf8').trim(); } catch (e) { fail('UNAVAILABLE', `${what}: its token file cannot be read (${e.code || 'error'})`); }
     if (!/^[\x21-\x7e]{8,4096}$/.test(raw)) fail('UNAVAILABLE', `${what}: its token file does not hold a token`);
-    if (!cfg.wrapping_token_file) return raw;
+    return raw;
+  };
+  // token_file is read for every request: an OpenBao Agent (or any renewer) replaces short-lived tokens in place.
+  // Only the token unwrapped from a single-use wrapping token is kept for the life of the process.
+  let tokenP = null;
+  const token = () => (!cfg.wrapping_token_file ? Promise.resolve().then(readTokenFile) : tokenP ??= (async () => {
+    const raw = readTokenFile();
     if (creationPath) {
       const looked = await call('POST', 'sys/wrapping/lookup', '', { token: raw });
       if (looked.status !== 200) fail('FORBIDDEN', `${what}: the wrapping token is not valid (HTTP ${looked.status}): it is single-use and short-lived, issue a new one`);
