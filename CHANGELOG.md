@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.28.3
+## 0.28.3 (2026-12-01)
 
 ### Meeting channel changes and host upgrade
 
