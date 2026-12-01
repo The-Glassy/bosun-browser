@@ -80,6 +80,8 @@ const LABEL_FRESH_MS = 120_000; // speaker labels count as working this long aft
 // Words that never count towards barge_in_min_words (someone agreeing while Bosun speaks is no interruption).
 const BACKCHANNEL = new Set(['mhm', 'mhmm', 'mm', 'hm', 'hmm', 'uh', 'huh', 'um', 'yeah', 'yes', 'yep', 'ok', 'okay', 'right', 'sure', 'ага', 'угу', 'так', 'да', 'ну', 'ja', 'jo', 'genau', 'áno', 'hej']);
 const words = (text) => normalize(text || '').split(' ').filter(Boolean);
+const differentSpeaker = (a, b) => a && b && a !== b;
+const turnMessageId = (m, seq) => `${m.id}:${seq}`;
 const SPEC_MATCH_MS = 10_000; // a publish this long after its speculative stream's last chunk or complete is matched by its text
 const SPEC_STREAMS = 8; // speculative streams kept per meeting
 const SPEC_EARLY_MAX = 200; // chunks that came ahead of a missing one, kept per stream
@@ -429,8 +431,8 @@ export class Meetings {
       speakerKey: `__s${crypto.randomBytes(8).toString('hex')}`, speakerLog: [], speakerTimer: null, speakersSeen: false, lastNamedAt: 0,
       // Turns: finals held for more of the same turn (turn_hold_ms), speech heard since the last turn went to the agent,
       // the open segment's text (what a barge-in counts from), what Bosun said lately (its own voice coming back).
-      hold: null, lastHumanAt: 0, heardSeq: 0, lastTurnSeq: 0, partialNow: null, saidRecent: [], bargeIns: 0, interrupts: 0,
-      // The last turn the agent was given ({seq, segs, speaker, at}), the newest turn it answered, turns reopened.
+      hold: null, lastHumanAt: 0, heardSeq: 0, lastFinalSeq: 0, lastTurnSeq: 0, partialNow: null, saidRecent: [], bargeIns: 0, interrupts: 0,
+      // The latest delivered revision, the newest turn the agent answered, and turns reopened.
       lastTurn: null, answeredSeq: 0, extendedSeqs: new Set(), turnsExtended: 0, publishesDropped: 0,
       // Speech settings for this meeting only (meeting_join), speculative streams (speculative_speech).
       overrides, specStreams: new Map(), specSpoken: 0, specCancelled: 0,
@@ -937,18 +939,23 @@ export class Meetings {
   // A partial of the live transcript: a bosun:meeting-transcript event (transcript_partials, transcript_events) and,
   // with agent_partials, at most every agent_partials_interval_s on the channel.
   onPartial(m, seg) {
+    if (seg.seq <= m.lastFinalSeq || seg.seq < m.partialNow?.seq ||
+        (seg.seq === m.partialNow?.seq && seg.text === m.partialNow.text)) return;
     const d = this.settings.effective(m.tenant).values;
     this.maybeBargeIn(m, seg, d);
     const human = this.heard(m, seg);
-    this.openSegment(m, seg, human);
-    if (human) this.maybeExtend(m, seg, d);
+    const spoken = { ...seg, ...this.speakerFor(m, seg, { open: true }) };
+    this.openSegment(m, spoken, human);
+    if (human) this.maybeExtend(m, spoken, d);
     // New speech while a turn is held: it waits for this speech's final (or TURN_PARTIAL_WAIT_MS after the pause).
-    if (human && m.hold && seg.seq > m.hold.lastSeq) this.holdFor(m, this.partialWait(m, d));
+    if (human && m.hold && seg.seq > m.hold.lastSeq && !differentSpeaker(m.hold.speaker, spoken.speaker)) {
+      this.holdFor(m, this.partialWait(m, d));
+    }
     const onChannel = m.channelOpen && this.bus?.channelReady?.(m.tenant, m.channelId);
     if (m.partials && d.transcript_events !== 'never' && !(d.transcript_events === 'auto' && onChannel)) this.emitLive(m, 'transcript', seg);
     if (!onChannel || !d.agent_partials || this.now() - m.partialSentAt < d.agent_partials_interval_s * 1000) return;
     m.partialSentAt = this.now();
-    this.incoming(m, { ...seg, ...this.speakerFor(m, seg, { open: true }) }).catch(() => {});
+    this.incoming(m, spoken).catch(() => {});
   }
 
   // A final of the live transcript, stamped with who the page showed speaking: held turn_hold_ms (turn_hold_complete_ms
@@ -957,6 +964,10 @@ export class Meetings {
   // Someone else's final ends the turn held before it.
   onFinal(m, seg) {
     Object.assign(seg, this.speakerFor(m, seg));
+    // Scribe segment numbers span socket reconnects and are ordered across speakers in this meeting.
+    // Ignore a replay before it can change barge-in, hold or publish state.
+    if (seg.seq <= m.lastFinalSeq) return;
+    m.lastFinalSeq = seg.seq;
     const d = this.settings.effective(m.tenant).values;
     this.maybeBargeIn(m, seg, d);
     const human = this.heard(m, seg);
@@ -964,7 +975,7 @@ export class Meetings {
     if (!human) { if (words(seg.text).length) seg.echo = true; return this.deliver(m, seg, d); }
     if (d.turn_hold_ms && !m.finishing && m.state !== 'ended') this.maybeExtend(m, seg, d);
     if (!d.turn_hold_ms || m.finishing || m.state === 'ended') { this.flushHold(m); return this.deliver(m, seg, d); }
-    if (m.hold && m.hold.speaker && seg.speaker && m.hold.speaker !== seg.speaker) this.flushHold(m);
+    if (m.hold && differentSpeaker(m.hold.speaker, seg.speaker)) this.flushHold(m);
     const h = m.hold ??= { segs: [], timer: null, first: this.now(), gen: m.consentGen, speaker: null };
     h.segs.push(seg);
     h.lastSeq = seg.seq;
@@ -972,7 +983,7 @@ export class Meetings {
     h.speaker ??= seg.speaker || null;
     // A later segment already being said (its partial came before this final's timestamped copy) holds it like a
     // partial during the hold would.
-    const later = m.partialNow && m.partialNow.seq > seg.seq && m.partialNow.human;
+    const later = m.partialNow?.seq > seg.seq && m.partialNow.human && !differentSpeaker(h.speaker, m.partialNow.speaker);
     const ms = later ? this.partialWait(m, d) : this.turnComplete(seg.text) ? Math.min(d.turn_hold_complete_ms, d.turn_hold_ms) : d.turn_hold_ms;
     if (!ms || this.now() - h.first >= TURN_MAX_MS) return this.flushHold(m);
     this.holdFor(m, ms);
@@ -980,42 +991,49 @@ export class Meetings {
 
   // The newest segment heard (a final never replaces a later segment's partial): what a barge-in counts from.
   openSegment(m, seg, human) {
-    if (!m.partialNow || seg.seq >= m.partialNow.seq) m.partialNow = { seq: seg.seq, text: seg.text, human };
+    if (!m.partialNow || seg.seq >= m.partialNow.seq) m.partialNow = { seq: seg.seq, text: seg.text, speaker: seg.speaker, human };
   }
 
   partialWait(m, d) { return Math.max(d.turn_hold_ms, m.vadSilenceS * 1000 + TURN_PARTIAL_WAIT_MS); }
 
   // Still thinking (addendum to item 3): the speaker goes on after their turn went to the agent and before it answered
   // it (no publish, no meeting_speak for it, nothing of Bosun's but an acknowledgement playing), within turn_extend_s.
-  // The turn is reopened: it is held again with what comes now and goes once more, merged (extends_turn), when they
-  // are done. The agent hears at once (bosun:meeting-turn-extended); its publishes for the old turn are dropped
+  // Hold the new speech separately from the previous revision. The agent hears at once
+  // (bosun:meeting-turn-extended); its publishes for the old revision are dropped
   // (superseded_publish). The old turn's acknowledgement, if still to come, is not played; the merged turn gets one.
   maybeExtend(m, seg, d) {
     const t = m.lastTurn;
     // A turn whose text was forgotten since (a deletion) is never reopened: its text would be sent again.
-    if (!t || t.gen !== m.consentGen || !d.turn_extend_s || !d.turn_hold_ms || seg.seq <= t.seq || m.hold || m.extendedSeqs.has(t.seq) || m.answeredSeq >= t.seq) return;
+    if (!t || t.gen !== m.consentGen || seg.seq <= t.seq) return;
+    if (differentSpeaker(t.speaker, seg.speaker)) t.sealed = true;
+    if (t.sealed || m.hold || m.answeredSeq >= t.seq || !d.turn_extend_s || !d.turn_hold_ms) return;
+    if (t.reopens >= d.turn_max_reopens) { t.sealed = true; return; }
     if (this.now() - t.at > d.turn_extend_s * 1000 || (m.speech && m.speech.kind !== 'ack')) return;
-    const who = seg.speaker || this.speakerFor(m, seg, { open: !seg.final }).speaker || null;
-    if (t.speaker && who && t.speaker !== who) return; // someone else: a turn of their own
+    t.reopens++;
+    t.sealed = t.reopens >= d.turn_max_reopens;
     m.extendedSeqs.add(t.seq);
     if (m.extendedSeqs.size > 50) m.extendedSeqs.delete(m.extendedSeqs.values().next().value);
     m.turnsExtended++;
     if (m.ackTimer) m.lastAck = 0; // a clip that never played doesn't hold back the real end's (one played already does)
     clearTimeout(m.ackTimer);
     m.ackTimer = null;
-    m.hold = { segs: [...t.segs], timer: null, first: this.now(), gen: t.gen, speaker: t.speaker, lastSeq: t.seq, lastAt: this.now(), extends: t.seq };
+    m.hold = { segs: [], timer: null, first: this.now(), gen: t.gen, speaker: t.speaker || seg.speaker, lastSeq: t.seq, previous: t };
     this.holdFor(m, this.partialWait(m, d));
-    const text = t.segs.map((x) => x.text).join(' ');
-    const data = { turn_seq: t.seq, turn_text: text, text_so_far: seg.text, ...(who ? { speaker: who } : {}) };
+    this.turnNotice(m, t, d, 'turn-extended', m.hold.speaker);
+  }
+
+  turnNotice(m, t, d, kind, speaker = t.speaker) {
+    const extended = kind === 'turn-extended';
+    const data = { turn_id: t.id, revision: t.revision + (extended ? 1 : 0), turn_seq: t.seq, reopen_attempt: t.reopens, speaker: speaker || null };
     if (m.channelOpen && this.bus?.channelReady?.(m.tenant, m.channelId)) {
       this.bus.channelIncoming(m.tenant, m.channelId, [{
-        channelId: m.channelId, messageId: `${m.id}:ext${t.seq}`, threadId: m.id,
+        channelId: m.channelId, messageId: `${t.id}:${kind}:${t.reopens}`, threadId: m.id,
         author: { id: 'bosun', name: botName(m.name) }, timestamp: new Date(this.now()).toISOString(),
-        content: [{ type: 'text', text: `(${who || 'the speaker'} went on after "${text}": "${seg.text}" — wait for the whole turn; it comes again, merged, when they are done)` }],
-        metadata: { meeting_id: m.id, platform: m.platform.name, turn_extended: true, ...data },
-        tags: ['bosun:meeting-turn-extended', `bosun:meeting=${m.id}`],
+        content: [{ type: 'text', text: extended ? 'The speaker continued. Wait for the next turn revision.' : 'No new speech was committed. The previous revision can be answered.' }],
+        metadata: { meeting_id: m.id, platform: m.platform.name, turn_extended: extended, ...data },
+        tags: [`bosun:meeting-${kind}`, `bosun:meeting=${m.id}`],
       }]).catch(() => {});
-    } else if (d.transcript_events !== 'never') this.emitLive(m, 'turn-extended', data);
+    } else if (d.transcript_events !== 'never') this.emitLive(m, kind, data);
   }
 
   // A final that clearly ends a sentence: a question, or a sentence of at least three words with a full stop that
@@ -1046,12 +1064,22 @@ export class Meetings {
     m.hold = null;
     clearTimeout(h.timer);
     if (h.gen !== m.consentGen) return;
-    const seg = h.segs.length === 1 && !h.extends ? h.segs[0] : this.mergeTurn(m, h.segs);
-    if (h.extends) seg.extends_turn = h.extends;
-    // Reopened, but nothing came of it (Scribe committed nothing): the same turn again, answerable again.
-    if (h.extends && seg.seq === h.extends) m.extendedSeqs.delete(h.extends);
+    const d = this.settings.effective(m.tenant).values;
+    const previous = h.previous;
+    if (previous && !h.segs.length) {
+      m.extendedSeqs.delete(previous.seq);
+      this.maybeAck(m, previous, d);
+      this.turnNotice(m, previous, d, 'turn-restored', h.speaker);
+      return;
+    }
+    const segs = previous ? [...previous.segs, ...h.segs] : h.segs;
+    const seg = segs.length === 1 ? segs[0] : this.mergeTurn(m, segs);
+    if (previous) {
+      seg.extends_turn = previous.seq;
+      if (h.speaker) seg.speaker = h.speaker;
+    }
     seg.held_ms = this.now() - h.lastAt;
-    this.deliver(m, seg, this.settings.effective(m.tenant).values);
+    this.deliver(m, seg, d, previous);
   }
 
   mergeTurn(m, segs) {
@@ -1195,21 +1223,34 @@ export class Meetings {
 
   // A turn to the agent: acknowledged (ack_on_final), sent on the meeting's channel, and as a bosun:meeting-transcript
   // event unless the channel took it (transcript_events).
-  deliver(m, seg, d) {
+  deliver(m, seg, d, previous) {
     // Whether the turn names the agent (the join name, the account name the call shows, name_aliases). Bosun's own
     // voice coming back never does.
     if (seg.final) seg.addressed = !seg.echo && isAddressed(seg.text, this.aliases(m, d));
-    if (!seg.echo && seg.seq >= m.lastTurnSeq) { // Bosun's own voice is not someone's turn
-      m.lastTurnSeq = seg.seq;
-      m.lastTurn = { seq: seg.seq, segs: seg.merged_seqs ? (seg.parts || [seg]) : [seg], speaker: seg.speaker || null, at: this.now(), gen: m.consentGen };
+    let version;
+    if (!seg.echo) { // Bosun's own voice is not someone's turn
+      const id = previous?.id ?? turnMessageId(m, seg.seq);
+      const revision = previous ? previous.revision + 1 : 1;
+      version = { turn_id: id, revision, supersedes: previous ? turnMessageId(m, previous.seq) : null };
+      if (seg.seq >= m.lastTurnSeq) {
+        m.lastTurnSeq = seg.seq;
+        m.lastTurn = {
+          id, revision, seq: seg.seq, segs: seg.parts ?? [seg], text: seg.text, speaker: seg.speaker || null,
+          at: this.now(), gen: m.consentGen, reopens: previous?.reopens ?? 0, sealed: previous?.sealed ?? false,
+        };
+      }
     }
     if (!seg.echo) this.maybeAck(m, seg, d);
+    // Keep complete revisions on the transcript event lane. The channel can reconstruct an extension
+    // by appending the suffix to the revision named in supersedes.
+    const full = { ...seg, ...version };
     const onChannel = m.channelOpen && this.bus?.channelReady?.(m.tenant, m.channelId);
-    if (!onChannel) { if (d.transcript_events !== 'never') this.emitLive(m, 'transcript', seg); return; }
-    if (d.transcript_events === 'always') this.emitLive(m, 'transcript', seg);
+    if (!onChannel) { if (d.transcript_events !== 'never') this.emitLive(m, 'transcript', full); return; }
+    if (d.transcript_events === 'always') this.emitLive(m, 'transcript', full);
     // A text forgotten meanwhile (an opt-out, a deletion) is not sent as the event after all.
     const gen = m.consentGen;
-    this.incoming(m, seg).then((ok) => { if (!ok && d.transcript_events === 'auto' && gen === m.consentGen) this.emitLive(m, 'transcript', seg); }, () => {});
+    const channel = previous ? { ...full, text: seg.text.slice(previous.text.length) } : full;
+    this.incoming(m, channel).then((ok) => { if (!ok && d.transcript_events === 'auto' && gen === m.consentGen) this.emitLive(m, 'transcript', full); }, () => {});
   }
 
   // The names this meeting answers to, as addressed.mjs keys (kept until the names or the aliases change).
@@ -1224,12 +1265,13 @@ export class Meetings {
   async incoming(m, seg) {
     const who = seg.speaker || null;
     const msg = {
-      channelId: m.channelId, messageId: `${m.id}:${seg.seq}${seg.final ? '' : `:p${Math.round(this.now() % 1e9)}`}`, threadId: m.id,
+      channelId: m.channelId, messageId: `${turnMessageId(m, seg.seq)}${seg.final ? '' : `:p${Math.round(this.now() % 1e9)}`}`, threadId: m.id,
       author: { id: who ? `speaker:${who}` : 'meeting', name: who || 'Meeting' }, timestamp: seg.at || new Date(this.now()).toISOString(),
       content: [{ type: 'text', text: seg.text }],
       metadata: {
         meeting_id: m.id, platform: m.platform.name, seq: seg.seq, start_s: seg.start_s, end_s: seg.end_s, final: !!seg.final, ...(seg.lang ? { lang: seg.lang } : {}), ...(who ? { speaker: who } : {}), ...(seg.speakers ? { speakers: seg.speakers } : {}),
         ...(seg.final && !seg.echo ? { turn_seq: seg.seq } : {}), ...(seg.final ? { addressed: !!seg.addressed } : {}), ...(seg.extends_turn ? { extends_turn: seg.extends_turn } : {}),
+        ...(seg.turn_id ? { turn_id: seg.turn_id, revision: seg.revision, supersedes: seg.supersedes, text_mode: seg.supersedes ? 'append' : 'full' } : {}),
         ...(seg.merged_seqs ? { merged_seqs: seg.merged_seqs } : {}), ...(seg.held_ms !== undefined ? { held_ms: seg.held_ms } : {}), ...(seg.echo ? { echo_suspected: true } : {}),
       },
       tags: ['bosun:meeting-transcript', `bosun:meeting=${m.id}`, ...(seg.final ? [] : ['bosun:partial']), ...(seg.echo ? ['bosun:echo-suspected'] : [])],

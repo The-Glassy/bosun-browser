@@ -6,7 +6,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { z } from 'zod';
-import { startBosun, connect, until, sleep } from './helpers.mjs';
+import { startBosun, connect, until, sleep, TOKEN_B } from './helpers.mjs';
 import { startFakeMeet, fakeAudio } from './fakemeet.mjs';
 import { startFakeElevenLabs, tonePcm, toneWav } from './fakeelevenlabs.mjs';
 import { meet } from '../src/meetings/platforms/meet.mjs';
@@ -32,8 +32,8 @@ async function withService(fn) {
   try { return await fn(svc, ev, audio); } finally { await svc.stop(); }
 }
 
-async function host(svc) {
-  const c = await connect(svc, undefined, { capabilities: MCPL });
+async function host(svc, token) {
+  const c = await connect(svc, token, { capabilities: MCPL });
   Object.assign(c, { registered: [], incoming: [] });
   c.setRequestHandler(z.object({ method: z.literal('push/event'), params: z.any() }), async () => ({ accepted: true }));
   c.setRequestHandler(z.object({ method: z.literal('channels/register'), params: z.any() }), async (r) => {
@@ -46,7 +46,7 @@ async function host(svc) {
   });
   c.setNotificationHandler(z.object({ method: z.literal('channels/changed'), params: z.any() }), async () => {});
   await c.request({ method: 'featureSets/update', params: { enabled: [MEETING_SET], effectiveCapabilities: ['tools', 'pushEvents', 'channels.*'] } }, z.any());
-  c.publish = (channelId, text) => c.request({ method: 'channels/publish', params: { conversationId: '', channelId, content: [{ type: 'text', text }] } }, z.any());
+  c.publish = (channelId, text, turn_seq) => c.request({ method: 'channels/publish', params: { conversationId: '', channelId, turn_seq, content: [{ type: 'text', text }] } }, z.any());
   c.finals = () => c.incoming.filter((m) => m.metadata.final);
   return c;
 }
@@ -58,11 +58,152 @@ async function admitted(c) {
   const id = r.json().meeting_id;
   fake.admit(code);
   await until(async () => (await status(c, id)).state === 'recording', 15_000);
-  await until(() => c.registered.length === 1, 10_000);
+  await until(() => c.registered.some((ch) => ch.id === `bosun:meeting:${id}`), 10_000);
   return { id, code, chId: `bosun:meeting:${id}` };
 }
 const mics = (code) => fake.room(code).media.filter((m) => 'mic' in m).map((m) => m.mic);
 const segments = async (c, id) => (await c.call('meeting_transcript', { meeting_id: id })).json().segments;
+
+function commitSegment(conn, seq, speaker, text) {
+  const words = [{ type: 'word', text, start: seq - 1, end: seq, speaker_id: speaker }];
+  conn.ws.send(JSON.stringify({ message_type: 'committed_transcript', text }));
+  conn.ws.send(JSON.stringify({ message_type: 'committed_transcript_with_timestamps', text, words }));
+}
+
+test('28 pauses grow the channel by the new speech and fixed notices while complete revisions remain available', async (t) => {
+  await withService(async (svc, ev) => {
+    const c = await host(svc);
+    const settings = await c.call('speech_settings_set', { turn_max_reopens: 32, turn_hold_complete_ms: 0, transcript_events: 'always' });
+    assert.equal(settings.json().effective.turn_max_reopens, 32);
+    const { id } = await admitted(c);
+    const m = svc.meetings.active.get(id);
+    await until(() => m.transcript?.state === 'live', 5000);
+    const conn = el.conns.at(-1);
+    const fragments = Array.from({ length: 28 }, (_, i) => `Segment ${i + 1} describes the schedule. ${'The report includes the dates, staffing, and budget. '.repeat(6).trim()}`);
+    let full = '', oldChannelChars = 0, newChannelChars = 0;
+    for (const [i, text] of fragments.entries()) {
+      commitSegment(conn, i + 1, 'Alice', text);
+      await until(() => c.finals().length === i + 1, 5000);
+      const rev = c.finals()[i];
+      const previous = c.finals()[i - 1];
+      assert.equal(rev.metadata.turn_id, c.finals()[0].messageId);
+      assert.equal(rev.metadata.revision, i + 1);
+      assert.equal(rev.metadata.supersedes, previous?.messageId ?? null);
+      assert.equal(rev.metadata.text_mode, previous ? 'append' : 'full');
+      assert.equal(rev.metadata.speaker, 'Alice');
+      assert.equal(rev.content[0].text, (previous ? ' ' : '') + text);
+      newChannelChars += rev.content[0].text.length;
+      if (previous) {
+        const notice = c.incoming.find((msg) => msg.tags.includes('bosun:meeting-turn-extended') && msg.metadata.revision === i + 1);
+        assert.equal(notice.metadata.turn_id, rev.metadata.turn_id);
+        assert.equal(notice.metadata.speaker, 'Alice');
+        assert.ok(notice.content[0].text.length <= 80);
+        assert.doesNotMatch(JSON.stringify(notice), /Segment |turn_text|text_so_far/);
+        newChannelChars += notice.content[0].text.length;
+        oldChannelChars += `(Alice went on after "${full}": "${text}" — wait for the whole turn; it comes again, merged, when they are done)`.length;
+      }
+      full += rev.content[0].text;
+      oldChannelChars += full.length;
+      assert.ok(newChannelChars <= full.length + i * 80);
+    }
+    assert.equal(c.finals().filter((msg) => msg.metadata.text_mode === 'full').length, 1);
+    assert.equal(c.incoming.length, 55);
+    assert.equal(c.incoming.reduce((sum, msg) => sum + msg.content[0].text.length, 0), newChannelChars);
+    assert.equal(full, fragments.join(' '));
+    assert.ok(newChannelChars < oldChannelChars / 20);
+    const recorded = (await segments(c, id)).map((seg) => seg.text);
+    assert.deepEqual(recorded, fragments);
+    const completeRevisions = ev.transcript.filter((item) => item.final);
+    assert.deepEqual(completeRevisions.map((item) => [item.revision, item.text]),
+      fragments.map((_, i) => [i + 1, fragments.slice(0, i + 1).join(' ')]));
+    assert.equal(c.finals().at(-1).metadata.merged_seqs.map((seq) => recorded[seq - 1]).join(' '), full);
+    t.diagnostic(`0.28.2 channel text: ${oldChannelChars} chars. 0.28.3 channel text: ${newChannelChars} chars. Latest transcript: ${full.length} chars.`);
+    await c.call('meeting_leave', { meeting_id: id });
+    await c.close();
+  });
+});
+
+test('reconnect replays cannot revise a turn, and a new speaker and the reopening cap split turns', async () => {
+  await withService(async (svc) => {
+    const c = await host(svc);
+    const other = await host(svc, TOKEN_B);
+    await c.call('speech_settings_set', { turn_hold_complete_ms: 0, agent_partials: true });
+    const { id } = await admitted(c);
+    const m = svc.meetings.active.get(id);
+    await until(() => m.transcript?.state === 'live', 5000);
+    let conn = el.conns.at(-1);
+    for (let seq = 1; seq <= 5; seq++) {
+      commitSegment(conn, seq, 'Alice', `Here is sentence ${seq}.`);
+      await until(() => c.finals().length === seq, 5000);
+    }
+    assert.deepEqual(c.finals().map((f) => f.metadata.revision), [1, 2, 3, 4, 1]);
+    const last = c.finals().at(-1);
+    assert.notEqual(last.metadata.turn_id, c.finals()[0].metadata.turn_id);
+    const previousConnections = el.conns.length;
+    const previous = m.transcript.since();
+    el.drop();
+    await c.close();
+    const reconnected = await host(svc);
+    await until(() => reconnected.registered.length === 1 && m.transcript.state === 'live' && el.conns.length > previousConnections, 5000);
+    conn = el.conns.at(-1);
+    // A repeated final and a delayed older revision from before the reconnect.
+    m.transcript.on.final({ ...previous[4] });
+    m.transcript.on.final({ ...previous[3] });
+    m.transcript.on.partial({ ...previous[3], final: false });
+    commitSegment(conn, 6, 'Alice', 'I have something to add.');
+    await until(() => reconnected.finals().length === 1, 5000);
+    const revision = reconnected.finals()[0];
+    assert.equal(revision.metadata.supersedes, last.messageId);
+    assert.equal(revision.metadata.turn_id, last.metadata.turn_id);
+    commitSegment(conn, 7, 'Bob', 'I have another point.');
+    await until(() => reconnected.finals().length === 2, 5000);
+    commitSegment(conn, 8, 'Alice', 'I have another point.');
+    await until(() => reconnected.finals().length === 3, 5000);
+    assert.deepEqual(reconnected.finals().map((f) => [f.metadata.seq, f.metadata.revision, f.metadata.speaker]),
+      [[6, 2, 'Alice'], [7, 1, 'Bob'], [8, 1, 'Alice']]);
+    assert.equal(reconnected.incoming.length, 4, 'only one reopen and three finals');
+    assert.notEqual(reconnected.finals()[2].metadata.turn_id, last.metadata.turn_id);
+    const history = await segments(reconnected, id);
+    assert.deepEqual(history.map((seg) => seg.seq), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.equal(revision.metadata.merged_seqs.map((seq) => history[seq - 1].text).join(' '),
+      'Here is sentence 5. I have something to add.');
+    assert.deepEqual(other.registered, []);
+    assert.deepEqual(other.incoming, []);
+    await reconnected.call('meeting_leave', { meeting_id: id });
+    await reconnected.close();
+    await other.close();
+  });
+});
+
+test('a reopen that commits nothing restores the existing revision and counts toward the cap', async () => {
+  await withService(async (svc) => {
+    const c = await host(svc);
+    await c.call('speech_settings_set', { turn_max_reopens: 1, turn_hold_complete_ms: 0 });
+    const { id, chId } = await admitted(c);
+    const m = svc.meetings.active.get(id);
+    await until(() => m.transcript?.state === 'live', 5000);
+    const conn = el.conns.at(-1);
+    commitSegment(conn, 1, 'Alice', 'This is the first turn.');
+    await until(() => c.finals().length === 1, 5000);
+    m.transcript.on.partial({ seq: 2, start_s: 1, end_s: 2, final: false, speaker: 'Alice', text: 'I was' });
+    const control = (tag) => c.incoming.find((msg) => msg.tags.includes(`bosun:meeting-turn-${tag}`));
+    await until(() => control('extended'), 5000);
+    assert.equal((await c.publish(chId, 'This is too early.')).dropped, true);
+    await until(() => control('restored'), 5000);
+    const restored = control('restored');
+    assert.equal(restored.metadata.turn_id, c.finals()[0].metadata.turn_id);
+    assert.equal(restored.metadata.revision, 1);
+    assert.equal(restored.metadata.reopen_attempt, control('extended').metadata.reopen_attempt);
+    assert.equal(c.finals().length, 1);
+    commitSegment(conn, 2, 'Alice', 'Now the speaker continues.');
+    await until(() => c.finals().length === 2, 5000);
+    assert.equal(c.finals()[1].metadata.revision, 1);
+    assert.notEqual(c.finals()[1].metadata.turn_id, restored.metadata.turn_id);
+    assert.equal((await c.publish(chId, 'Thanks for explaining.', restored.metadata.turn_seq)).delivered, true);
+    await c.call('meeting_leave', { meeting_id: id });
+    await c.close();
+  });
+});
 
 test('which finals end a sentence (turn_hold_complete_ms): questions and full sentences; not a trailing "and", "the", "що" or "…"', () => {
   const done = (t) => Meetings.prototype.turnComplete.call(null, t);
@@ -423,8 +564,11 @@ test('still thinking: the speaker goes on after their turn went to the agent and
     await until(() => c.incoming.some((m) => m.tags.includes('bosun:meeting-turn-extended')), 10_000);
     const ext = c.incoming.find((m) => m.tags.includes('bosun:meeting-turn-extended'));
     assert.equal(ext.metadata.turn_seq, 1);
-    assert.equal(ext.metadata.turn_text, 'I have a question about the budget.');
-    assert.ok(ext.metadata.text_so_far.length > 0);
+    assert.equal(ext.metadata.turn_id, first.metadata.turn_id);
+    assert.equal(ext.metadata.revision, 2);
+    assert.equal(ext.metadata.turn_text, undefined);
+    assert.equal(ext.metadata.text_so_far, undefined);
+    assert.doesNotMatch(ext.content[0].text, /about the budget|about the timeline/);
     assert.equal(ext.author.id, 'bosun');
     assert.ok(ext.at - first.at < 2500, `${ext.at - first.at} ms after the first part`);
     // Its answer to the first part: not said.
@@ -434,7 +578,11 @@ test('still thinking: the speaker goes on after their turn went to the agent and
     // The whole turn when they are done.
     await until(() => c.finals().length === 2, 15_000);
     const merged = c.finals()[1];
-    assert.equal(merged.content[0].text, 'I have a question about the budget. And also about the timeline.');
+    assert.equal(merged.content[0].text, ' And also about the timeline.');
+    assert.equal(merged.metadata.turn_id, first.metadata.turn_id);
+    assert.equal(merged.metadata.revision, 2);
+    assert.equal(merged.metadata.supersedes, first.messageId);
+    assert.equal(merged.metadata.text_mode, 'append');
     assert.equal(merged.metadata.extends_turn, 1);
     assert.deepEqual(merged.metadata.merged_seqs, [1, 2]);
     assert.equal(merged.metadata.turn_seq, 2);
@@ -449,10 +597,10 @@ test('still thinking: the speaker goes on after their turn went to the agent and
     await until(() => ev.speech.length === 1, 15_000);
     assert.equal(ev.speech[0].state, 'done');
     // A late publish naming the old turn is still dropped.
-    assert.equal((await c.publish(chId, 'About the budget again.').catch((e) => e)).delivered, true, 'no turn_seq: the current turn');
+    assert.equal((await c.publish(chId, 'About the budget again.', first.metadata.turn_seq)).dropped, true);
     const st = await status(c, id);
     assert.equal(st.turns_extended, 1);
-    assert.equal(st.publishes_dropped, 1);
+    assert.equal(st.publishes_dropped, 2);
     await c.call('meeting_leave', { meeting_id: id });
     await c.close();
   });
@@ -481,6 +629,8 @@ test('superseded_publish "speak": the publish for the reopened turn is said, fla
     audio.say(tonePcm(1.5));
     await until(() => c.finals().length === 3, 15_000);
     assert.equal(c.finals()[2].metadata.extends_turn, undefined);
+    assert.equal(c.finals()[2].metadata.revision, 1);
+    assert.notEqual(c.finals()[2].metadata.turn_id, c.finals()[1].metadata.turn_id);
     assert.equal(c.incoming.filter((m) => m.tags.includes('bosun:meeting-turn-extended')).length, 1);
     await c.call('meeting_leave', { meeting_id: id });
     await c.close();

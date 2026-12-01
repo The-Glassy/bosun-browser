@@ -3,7 +3,7 @@
 // the agent over its MCPL channel (meeting_channel, transcript_events, agent_partials, channel_prepare_chunks); the
 // acknowledgement played when someone finishes (ack_*); how long a final is held for more of the same turn (turn_hold_*)
 // and whether someone speaking over Bosun stops it (barge_in*); a turn reopened while the agent is still thinking
-// (turn_extend_s, superseded_publish); text spoken as the host streams it (speculative_speech); more names the agent
+// (turn_extend_s, turn_max_reopens, superseded_publish); text spoken as the host streams it (speculative_speech); more names the agent
 // answers to (name_aliases, for the finals' addressed mark). What a call passes
 // wins, then the tenant's setting, then the
 // environment (TTS_DEFAULT_BACKEND, ELEVENLABS_TTS_MODEL, ELEVENLABS_VOICE, TTS_VOICE, LIVE_TRANSCRIPT_VAD_SILENCE_S),
@@ -12,7 +12,7 @@
 import fs from 'fs';
 import path from 'path';
 import { ANNOUNCE_MODES, DEFAULT_MEETING_ANNOUNCE, DEFAULT_MEETING_BOT_NAME, DEFAULT_MEETING_OPTOUT,
-  LEAVE_TIMER_MIN_SEC, LEAVE_TIMER_MAX_SEC } from '../config.mjs';
+  LEAVE_TIMER_MIN_SEC, LEAVE_TIMER_MAX_SEC, TURN_MAX_REOPENS_LIMIT } from '../config.mjs';
 
 export { LEAVE_TIMER_MIN_SEC, LEAVE_TIMER_MAX_SEC };
 import { BACKENDS, SUPERTONIC_VOICES, EL_DEFAULT_TTS_MODEL, EL_DEFAULT_VOICE } from './speech.mjs';
@@ -79,6 +79,8 @@ export const SETTINGS = {
   // The speaker going on within turn_extend_s after their turn went to the agent, before the agent answered it: the
   // turn is reopened (turn_extended), and what the agent publishes for it is dropped (or, "speak", said all the same).
   turn_extend_s: (v) => (num(v, 0, 300) ? null : 'turn_extend_s must be a number of seconds from 0 to 300'),
+  turn_max_reopens: (v) => Number.isInteger(v) && num(v, 0, TURN_MAX_REOPENS_LIMIT)
+    ? null : `turn_max_reopens must be a whole number from 0 to ${TURN_MAX_REOPENS_LIMIT}`,
   superseded_publish: (v) => (SUPERSEDED_PUBLISH.includes(v) ? null : `superseded_publish must be one of ${SUPERSEDED_PUBLISH.join(', ')}`),
   // The meeting channel declares streaming {speculative: true}: text the host streams while the agent writes its
   // publish (channels/outgoing/chunk with speculative: true) is spoken sentence by sentence before the publish lands.
@@ -114,7 +116,7 @@ export const DEFAULTS = {
   meeting_channel: true, transcript_events: 'auto', agent_partials: false, agent_partials_interval_s: 1.5, channel_prepare_chunks: false,
   ack_on_final: false, ack_phrases: ACK_PHRASES_DEFAULT, ack_lang: null, ack_delay_ms: 100, ack_min_words: 3, ack_cooldown_s: 8,
   turn_hold_ms: 900, turn_hold_complete_ms: 300, barge_in: true, barge_in_min_words: 2, barge_in_min_s: 0.6,
-  turn_extend_s: 20, superseded_publish: 'drop', speculative_speech: false, name_aliases: [],
+  turn_extend_s: 20, turn_max_reopens: 3, superseded_publish: 'drop', speculative_speech: false, name_aliases: [],
 };
 
 export class SpeechSettings {
@@ -183,6 +185,7 @@ export class SpeechSettings {
       optout_detection: cfg.meetingOptOut == null || cfg.meetingOptOutSource === 'default' ? null : cfg.meetingOptOut === 'on',
       alone_leave_sec: cfg.meetingAloneLeaveSec,
       first_joiner_wait_sec: cfg.meetingFirstJoinerWaitSec,
+      turn_max_reopens: cfg.meetingTurnMaxReopens,
     };
     const out = {}, from = {};
     for (const [k, [v, f]] of Object.entries({
