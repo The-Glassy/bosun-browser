@@ -311,13 +311,98 @@ test('type with secret_id: a form that submits with GET no longer leaks the type
     const r = await c.call(name, args);
     assert.ok(!r.text.includes('hunter2-legacy') && r.text.includes('q=[masked]'), `${name}: ${r.text.slice(0, 200)}`);
   }
-  // An ordinary typed secret (a POST form) is still forgotten at once.
+  // An ordinary typed secret (a POST form) is only scrubbed from results; it is not held for handoff or reveal.
   const s2 = await c.open();
   await c.call('navigate', { session: s2, url: `${site.base}/login` });
   const again = (await c.call('secret_create', {})).json();
   await fetch(again.put_url, { method: 'PUT', body: 'not-kept-anywhere' });
   assert.equal((await c.call('type', { session: s2, selector: '#password', secret_id: again.secret_id })).isError, false);
   assert.deepEqual(svc.manager.guard.values(s2), []);
+});
+
+test('0.29 review: no prefix through a cut, submit_to segments, a re-rendering page at handoff, a GET form sent with a click', { timeout: 180_000 }, async (t) => {
+  const site = await startSite();
+  const storeDir = tmpDir();
+  fs.mkdirSync(path.join(storeDir, 'tenants', 'alice'), { recursive: true });
+  fs.writeFileSync(path.join(storeDir, 'tenants', 'alice', 'site'), SECRET, { mode: 0o600 });
+  const field = '<input id="password" type="password" name="password">';
+  // A framework keeps the field's value in its own state (updated by input events) and renders it back.
+  site.dyn['/dyn/react'] = `<title>React</title><form method="post" action="/session">${field}</form>
+    <script>const i = document.getElementById('password'); let state = ''; i.addEventListener('input', () => { state = i.value; });
+    setInterval(() => { if (i.value !== state) i.value = state; }, 50);</script>`;
+  // A page that keeps its own copy and puts it back whatever happens.
+  site.dyn['/dyn/stubborn'] = `<title>Stubborn</title><form method="post" action="/session">${field}</form>
+    <script>const i = document.getElementById('password'); let kept = ''; i.addEventListener('input', () => { if (i.value) kept = i.value; });
+    setInterval(() => { if (kept && i.value !== kept) i.value = kept; }, 50);</script>`;
+  site.dyn['/dyn/session-x'] = `<title>Login</title><form method="post" action="/session-x">${field}</form>`;
+  site.dyn['/dyn/get-click'] = '<title>Search</title><form method="get" action="/landing"><input id="password" type="password" name="q"><button id="go">Go</button></form>';
+  const plain = { store: 'files', path: 'tenants/alice/site', origin: site.base, selector: '#password' };
+  const doc = { stores: { files: { type: 'file', dir: storeDir } },
+    tenants: { alice: { recipes: { plain, strict: { ...plain, submit_to: [`${site.base}/session`] } } } } };
+  // secrets_reveal on: read is not masked by field metadata, so only the guard stands between the page and the result.
+  const svc = await startBosun({ BOSUN_SECRET_STORES: JSON.stringify(doc), SECRETS_REVEAL: '1' });
+  t.after(async () => { await svc.stop(); await site.close(); fs.rmSync(storeDir, { recursive: true, force: true }); });
+  const c = await connect(svc);
+  const prefix = SECRET.slice(0, 4);
+
+  await t.test('read: a maxChars that ends inside the value shows no part of it, in both modes', async () => {
+    const s = await c.open();
+    await c.call('navigate', { session: s, url: `${site.base}/mirror` });
+    assert.equal((await c.call('secret_fill', { session: s, recipe: 'plain' })).isError, false);
+    for (const mode of ['text', 'a11y']) {
+      const full = (await c.call('read', { session: s, mode })).text;
+      const body = full.slice(full.indexOf('\n\n') + 2);
+      const at = body.indexOf('[masked]');
+      assert.ok(at >= 0, `${mode}: ${body}`);
+      const cut = (await c.call('read', { session: s, mode, maxChars: at + 4 })).text;
+      assert.ok(!cut.includes(prefix), `${mode} cut at ${at + 4}: ${cut}`);
+    }
+    await c.call('session_close', { session: s });
+  });
+
+  await t.test('submit_to /session covers /session, not /session-x', async () => {
+    const s = await c.open();
+    await c.call('navigate', { session: s, url: `${site.base}/dyn/session-x` });
+    const r = await c.call('secret_fill', { session: s, recipe: 'strict', timeoutMs: 1500 });
+    assert.ok(r.isError && /submits to/.test(r.text), r.text);
+    assert.equal(await svc.manager.sessions.get(s).page.locator('#password').inputValue(), '');
+    await c.call('session_close', { session: s });
+  });
+
+  await t.test('handoff: a page that renders its state back loses the value too; one that re-inserts it gets no handoff', async () => {
+    const s = await c.open();
+    const page = () => svc.manager.sessions.get(s).page;
+    await c.call('navigate', { session: s, url: `${site.base}/dyn/react` });
+    assert.equal((await c.call('secret_fill', { session: s, recipe: 'plain' })).isError, false);
+    assert.equal(await page().locator('#password').inputValue(), SECRET);
+    const h = await c.call('request_human', { session: s, reason: 'check' });
+    assert.equal(h.isError, false, h.text);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(await page().locator('#password').inputValue(), '', 'the framework took the change and did not render the value back');
+    await c.call('session_close', { session: s });
+
+    const s2 = await c.open();
+    await c.call('navigate', { session: s2, url: `${site.base}/dyn/stubborn` });
+    assert.equal((await c.call('secret_fill', { session: s2, recipe: 'plain' })).isError, false);
+    const refused = await c.call('request_human', { session: s2, reason: 'check' });
+    assert.ok(refused.isError && /put the store-filled secret back/.test(refused.text), refused.text);
+    await c.call('session_close', { session: s2 });
+  });
+
+  await t.test('type with secret_id into a GET form, then a click sends it: later results mask it', async () => {
+    const s = await c.open();
+    await c.call('navigate', { session: s, url: `${site.base}/dyn/get-click` });
+    const made = (await c.call('secret_create', {})).json();
+    assert.equal((await fetch(made.put_url, { method: 'PUT', body: 'clicked-hunter2' })).status, 201);
+    assert.equal((await c.call('type', { session: s, selector: '#password', secret_id: made.secret_id })).isError, false);
+    const clicked = await c.call('click', { session: s, selector: '#go' });
+    assert.ok(svc.manager.sessions.get(s).page.url().endsWith('?q=clicked-hunter2'));
+    for (const r of [clicked, await c.call('sessions', {}), await c.call('read', { session: s, mode: 'text' })]) {
+      assert.ok(!r.text.includes('clicked-hunter2') && r.text.includes('q=[masked]'), r.text.slice(0, 300));
+    }
+    assert.deepEqual(svc.manager.guard.values(s), [], 'a typed value is only scrubbed: handoff and reveal stay as in 0.28');
+    await c.call('session_close', { session: s });
+  });
 });
 
 // What a sandboxed worker is: a service with no store configuration, only the gateway's socket for its tenant.
