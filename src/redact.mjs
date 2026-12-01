@@ -402,27 +402,28 @@ export function maskText(text, values = []) {
 }
 
 // Credentials in HTTP/SOCKS URLs must never survive errors or launch diagnostics. No secret suffix is retained.
-export const redactUrlCredentials = (text) => String(text).replace(/\b((?:https?|socks5):\/\/)[^\s/]*@/gi, '$1[masked]@');
+export const redactUrlCredentials = (text) => String(text).replace(/\b((?:https?|wss?|socks5):\/\/)[^\s/]*@/gi, '$1[masked]@');
 
 // Query and fragment parameters whose name says they carry a credential (an OAuth code, a signature, a session id,
 // besides what read masks by name): their values never leave in a URL that the read-only diagnostics report.
 const PARAM_HINT_RE = new RegExp(String.raw`${HINT_WORDS}|\b(?:code|key|apikey|auth|authorization|sig|signature|session|sessionid|sid|jwt|ticket|credentials?|state|nonce|assertion|samlresponse|samlrequest|access ?token|id ?token|refresh ?token|bearer|hash)\b`, 'i');
-const maskParams = (s) => s.replace(/([^&=?#]+)=([^&#]*)/g, (m, k, v) => {
-  let name = k;
-  try { name = decodeURIComponent(k.replace(/\+/g, ' ')); } catch {}
-  return v && PARAM_HINT_RE.test(hintText(name)) ? `${k}=[masked]` : m;
-});
+const maskParams = (s) => s.split(/([&#])/).map((part) => {
+  const eq = part.indexOf('=');
+  if (eq < 1 || eq === part.length - 1) return part;
+  const key = part.slice(part.lastIndexOf('?', eq) + 1, eq);
+  let name = key;
+  try { name = decodeURIComponent(key.replace(/\+/g, ' ')); } catch {}
+  return PARAM_HINT_RE.test(hintText(name)) ? `${part.slice(0, eq + 1)}[masked]` : part;
+}).join('');
 // A URL as console_messages and network_requests report it: no user:password, no credential-named parameter values,
-// no secret-format value and none of values (what the page shows in sensitive fields); a data: URL by its type and
-// length only. Cut to max characters after masking.
+// no secret-format value and none of values (what the page shows in sensitive fields); a data: URL by its length only. Cut to max characters after masking.
 export function maskUrl(raw, values = [], max = 2000) {
   let u = String(raw ?? '');
-  const data = /^data:([^,;]*)/i.exec(u);
-  if (data) return `data:${data[1].slice(0, 60) || 'text/plain'},… (${u.length} chars)`;
-  u = redactUrlCredentials(u);
+  if (/^data:/i.test(u)) return `data:[omitted] (${u.length} chars)`.slice(0, max);
+  u = maskText(redactUrlCredentials(u), values);
   const q = u.search(/[?#]/);
   if (q >= 0) u = u.slice(0, q) + maskParams(u.slice(q));
-  return maskText(u, values).slice(0, max);
+  return u.slice(0, max);
 }
 
 // A PDF of the page with the same elements covered that a screenshot masks: sensitive inputs, and every element

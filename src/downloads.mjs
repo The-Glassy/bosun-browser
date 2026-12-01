@@ -34,6 +34,10 @@ const SETTLE_MS = 5000; // click waits this long for a download it started to fi
 const GET_IDLE_MS = 60_000; // a GET whose client reads nothing for this long is dropped
 const GET_MAX_MS = 60 * 60_000; // and none may take longer than an hour
 const ID_RE = /^d[0-9a-f]{16}$/;
+const PROTECTED_DOWNLOAD = 'page exports are unavailable in a session that handled a secret';
+export function assertPageExport(s) {
+  if (s.blockPageExports) throw Object.assign(new Error(PROTECTED_DOWNLOAD), { code: 'SECRET_EXPORT_BLOCKED' });
+}
 
 const MIME = {
   txt: 'text/plain', srt: 'application/x-subrip', vtt: 'text/vtt', csv: 'text/csv', tsv: 'text/tab-separated-values', md: 'text/markdown',
@@ -131,12 +135,14 @@ export class Downloads extends EventEmitter {
   }
 
   async onDownload(s, d) {
+    if (s.blockPageExports) return this.refuse(this.track(s, d, null), d, PROTECTED_DOWNLOAD);
     const url = d.url();
     if (!s.dlDir) { // the context refuses it anyway (acceptDownloads false); this records why
       return this.refuse(this.track(s, d, url), null, 'downloads are off for this token (it is not in BROWSER_TENANT_DOWNLOAD_ALLOW)');
     }
     const f = this.track(s, d, url);
     const top = await topUrl(d.page()).catch(() => null);
+    if (s.blockPageExports) return this.refuseProtected(f, d);
     f.page = hostOf(top);
     return this.keep(s, d, url, f, top);
   }
@@ -145,8 +151,8 @@ export class Downloads extends EventEmitter {
   track(s, d, url) {
     const f = {
       id: `d${crypto.randomBytes(8).toString('hex')}`, tenant: s.tenant, session: s.id, seq: ++this.seq, state: 'downloading',
-      name: (() => { try { return safeName(d.suggestedFilename()); } catch { return 'download'; } })(),
-      source: sourceOf(url), page: null, by: null, size: 0, reason: null, startedAt: Date.now(), delivered: false,
+      name: url === null ? 'download' : (() => { try { return safeName(d.suggestedFilename()); } catch { return 'download'; } })(),
+      source: url === null ? 'protected session' : sourceOf(url), page: null, by: null, size: 0, reason: null, startedAt: Date.now(), delivered: false,
       dir: null, file: null, secret: null, urlExpiresAt: 0, expiresAt: Date.now() + this.cfg.downloadTtlMs, sending: false,
       // The browser's own file (see keep), known from the start so every refusal can make sure it is gone.
       abs: s.dlDir ? d._artifact?._initializer?.absolutePath ?? null : null, cleaning: false, leftover: false,
@@ -159,6 +165,7 @@ export class Downloads extends EventEmitter {
   }
 
   async keep(s, d, url, f, top) {
+    if (s.blockPageExports) return this.refuseProtected(f, d);
     const allow = this.allowFor(s.tenant) || [];
     if (allowsUrl(allow, url)) f.by = 'url';
     else if (top && allowsUrl(allow, top)) f.by = 'page';
@@ -182,6 +189,7 @@ export class Downloads extends EventEmitter {
       if (busy || over || f.state !== 'downloading') return;
       busy = true;
       try {
+        if (s.blockPageExports) { await d.cancel().catch(() => {}); return; }
         f.size = await measure();
         over = this.overLimit(f);
         if (over) await d.cancel().catch(() => {});
@@ -192,6 +200,7 @@ export class Downloads extends EventEmitter {
     let failure;
     try { failure = await d.failure(); } catch (e) { failure = String(e?.message || e); } finally { clearInterval(timer); f.check = null; }
     while (busy) await sleep(10); // a check still running when the download ended
+    if (s.blockPageExports) return this.refuseProtected(f, d);
     if (over) return this.refuse(f, d, over);
     if (failure) return this.fail(f, d, s.disposed ? `session closed (${s.closeReason})` : failure);
     let src;
@@ -209,7 +218,7 @@ export class Downloads extends EventEmitter {
       await fs.promises.rm(f.dir, { recursive: true, force: true }).catch(() => {});
       return this.fail(f, d, s.disposed ? `session closed (${s.closeReason})` : `could not keep the file (${e.code || e.message})`);
     }
-    if (this.closed || f.state !== 'downloading') return this.remove(f);
+    if (this.closed || s.blockPageExports || f.state !== 'downloading') return this.remove(f);
     f.state = 'ready';
     f.expiresAt = Date.now() + this.cfg.downloadTtlMs;
     this.settle(f);
@@ -253,6 +262,7 @@ export class Downloads extends EventEmitter {
   // A file Bosun made of a page (pdf_save): kept like a finished download of the session (same TTL, quota, limit
   // and download_get), reported by pdf_save itself (not again by download_wait), and listed in downloads.
   async saveFile(s, name, content, { mime = 'application/octet-stream', source = 'bosun', page = null } = {}) {
+    assertPageExport(s);
     if (policyOf(this.cfg, s.tenant) === 'ephemeral') throw new Error(NOT_ALLOWED);
     if (this.closed) throw new Error('service is shutting down');
     if (this.count(s.tenant) >= FILES_PER_TENANT) throw new Error(`this token holds ${FILES_PER_TENANT} downloads already; fetch them or let them expire`);
@@ -274,10 +284,21 @@ export class Downloads extends EventEmitter {
       await this.remove(f);
       throw new Error('could not keep the file');
     }
-    if (this.closed) { await this.remove(f); throw new Error('service is shutting down'); }
+    if (this.closed || s.blockPageExports) {
+      await this.remove(f);
+      assertPageExport(s);
+      throw new Error('service is shutting down');
+    }
     f.state = 'ready';
     this.settle(f);
     return f;
+  }
+
+  refuseProtected(f, d) {
+    f.name = 'download';
+    f.source = 'protected session';
+    f.page = null;
+    return this.refuse(f, d, PROTECTED_DOWNLOAD);
   }
 
   // d: null when the browser refused the download itself (nothing to cancel).

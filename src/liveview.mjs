@@ -356,6 +356,7 @@ export function createLiveView({ port = 0, host = '127.0.0.1', baseUrl = null, s
       wss.handleUpgrade(req, sock, head, (ws) => {
         ws.on('error', () => {});
         if (h.done) return ws.close(4410, 'handoff ended');
+        if (!h.page) return ws.close(4411, 'preparing the selected tab');
         // One viewer at a time. A viewer heard from within staleMs keeps the link; one that went quiet is replaced.
         if (h.viewer && Date.now() - h.viewer.lastSeen < staleMs) return ws.close(4409, 'another viewer is connected');
         attach(h, ws).catch(() => {});

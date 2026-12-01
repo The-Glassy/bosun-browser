@@ -382,21 +382,22 @@ part `{"notices": [...]}`: `tab_opened` (index, url, opened_by), `tab_closed` (a
 a tab was closed at once), `dialog_opened`, `dialog_dismissed` (with the reason).
 
 **Dialogs.** An `alert`, `confirm`, `prompt` or `beforeunload` dialog waits for `handle_dialog { session, accept,
-prompt_text? }` (accept true = OK, false = Cancel; a prompt without `prompt_text` gets its default). A call during
+dialog_id?, prompt_text? }` (accept true = OK, false = Cancel; a prompt without `prompt_text` gets its default). A call during
 which the page opens one (a `click` on a button that asks "Are you sure?") answers with `{dialog: {tab, type, message,
 default_value?, dismissed_in_sec}, url, note}` instead of its usual result; what it started finishes once the dialog
 is answered (a step it has not reached yet is not done: its call is over). Page tools on that tab are refused with
 `DIALOG_OPEN` until then; `tabs`, `handle_dialog`, `sessions` and the logs still work. A handoff is refused while a
 dialog is open in any tab of the session. A dialog nobody answers within `DIALOG_TIMEOUT_SEC` (30 s) is dismissed and reported. During
 a human handoff dialogs are dismissed at once and unread (the live view does not show them, and they may echo what
-the person types), as before. Dialog texts are masked like `read` text, including the session's secrets.
+the person types), as before. Messages and defaults are masked and tagged `untrusted: true`. Supply the reported
+`dialog_id` when entering `prompt_text` to bind the answer to that exact dialog.
 
 **Tabs.** A page that opens a tab (popup, `target=_blank`) adds it to the session; the selection stays where it is.
 `tabs { session }` lists them (index, url, title, selected, opened_by, dialog); `tabs { action: "select", index }`
 makes every page tool (and a later handoff) act on that tab; `tabs { action: "close", index }` closes one (the last
 one goes with `session_close`). When the selected tab closes (the page calls `window.close()`), the tab that opened
 it is selected, else the newest. At most `MAX_TABS_PER_TENANT` (8) tabs across a token's sessions; more are closed as
-they open, with a notice. Masking (read, screenshot, the handoff
+they open, with a notice. Opening a session reserves one of those tab slots. Masking (read, screenshot, the handoff
 scrub of store-filled values, the clearing of credential fields after a handoff) covers every tab. While a human has
 the session, a popup the handed-over tab opens (a "Sign in with …" window) is selected and the live view moves to it;
 when it closes, the view goes back.
@@ -416,6 +417,8 @@ route. Open the page in a chromium session instead. Sensitive fields and secret 
 not block it), so it is neither visible nor extractable from the PDF; a document title and link targets that hold
 one are masked too; the page's own styles, title and links are restored afterwards. Like screenshot masking, the mark
 errs on the safe side: a secret in the page's `<title>` covers the whole page.
+A session that has typed or saved a protected secret refuses PDFs and browser downloads for the rest of that
+session. This applies to every tab and to both inline and stored PDF outputs.
 A full-policy token gets the file like a download (`download_id`, `download_get`, the download TTL and quota,
 `DOWNLOAD_MAX_BYTES`), also without download hosts; an ephemeral token gets it in the result as an embedded
 `application/pdf` resource (up to 5 MB) and nothing is written to disk.
@@ -427,7 +430,7 @@ returns `{seq, at, tab, method, url, type, state, status, content_type, size, ms
 styles that loaded fine are left out unless `include_static`. `since` is the last `seq` you have. Each tab keeps the
 last 500 messages and 1000 requests (closed tabs too, the last 4 of them), each text or URL up to 4 KB. Nothing is
 recorded while a human has the session (handoff): the log notes how many entries it left out. There are **no bodies and no headers**
-except the content type, and nothing on the page is run, intercepted or changed. Texts and URLs are masked: secret
+except the media type from Content-Type. The page and its traffic are unchanged. Texts and URLs are masked: secret
 formats, the values of the pages' sensitive fields, every secret used in the session, credentials in URLs and the
 values of credential-like query parameters (`token`, `code`, `key`, `sig`, `session`, `state`, …). `filter` matches
 the masked URL, so it cannot be used to find out a masked value. `size` is the body as received (compressed or

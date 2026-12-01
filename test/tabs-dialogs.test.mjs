@@ -27,7 +27,7 @@ const PAGES = {
     console.debug('debug detail');
     fetch('/api/items?q=shoes&access_token=abc123secret&page=2').then((r) => r.text());
     fetch('/api/missing');
-    fetch('http://bosun-test.invalid/refused').catch(() => {});
+    fetch('/refused').catch(() => {});
     setTimeout(() => { throw new Error('boom uncaught'); }, 50);
   </script><img src="/pixel.png">`,
   '/api/items': '{"items": [1, 2, 3]}',
@@ -36,6 +36,7 @@ const PAGES = {
 async function startSite() {
   const srv = http.createServer((req, res) => {
     const p = req.url.split('?')[0];
+    if (p === '/refused') { req.socket.destroy(); return; }
     if (p === '/pixel.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(Buffer.alloc(68)); }
     const body = PAGES[p];
     res.writeHead(body ? 200 : 404, { 'content-type': p.startsWith('/api/') ? 'application/json' : 'text/html', 'set-cookie': 'sid=never-shown', 'x-secret-header': 'never-shown' });
@@ -62,9 +63,9 @@ test('dialogs: alert, confirm, prompt are held for handle_dialog; page tools wai
   await t.test('alert: the click answers with the dialog; read is refused until it is answered', async () => {
     const r = await c.call('click', { session: s, selector: '#alert' });
     assert.equal(r.isError, false, r.text);
-    assert.deepEqual(first(r).dialog, { tab: 0, type: 'alert', message: 'Hello from alert', dismissed_in_sec: first(r).dialog.dismissed_in_sec });
+    assert.deepEqual(first(r).dialog, { tab: 0, type: 'alert', message: 'Hello from alert', dialog_id: first(r).dialog.dialog_id, untrusted: true, dismissed_in_sec: first(r).dialog.dismissed_in_sec });
     const read = await c.call('read', { session: s, mode: 'text' });
-    assert.ok(read.isError && /alert dialog is open on this tab \("Hello from alert"\): answer it with handle_dialog/.test(read.text), read.text);
+    assert.ok(read.isError && /alert dialog is open on this tab: answer it with handle_dialog/.test(read.text), read.text);
     assert.match((await c.call('sessions')).text, /"dialog": "alert"/);
     const h = await c.call('handle_dialog', { session: s, accept: true });
     assert.equal(h.isError, false, h.text);
@@ -86,10 +87,14 @@ test('dialogs: alert, confirm, prompt are held for handle_dialog; page tools wai
     const r = await c.call('click', { session: s, selector: '#prompt' });
     assert.equal(first(r).dialog.type, 'prompt');
     assert.equal(first(r).dialog.default_value, 'anon');
-    await c.call('handle_dialog', { session: s, accept: true, prompt_text: 'Bosun' });
+    await c.call('handle_dialog', { session: s, accept: true, dialog_id: first(r).dialog.dialog_id, prompt_text: 'Bosun' });
     assert.match((await c.call('read', { session: s, mode: 'text' })).text, /prompt=Bosun/);
-    await c.call('click', { session: s, selector: '#prompt' });
-    await c.call('handle_dialog', { session: s, accept: true });
+    const current = first(await c.call('click', { session: s, selector: '#prompt' })).dialog;
+    const stale = await c.call('handle_dialog', { session: s, accept: true, prompt_text: 'old answer', dialog_id: first(r).dialog.dialog_id });
+    assert.ok(stale.isError && /no longer open/.test(stale.text));
+    const unbound = await c.call('handle_dialog', { session: s, accept: true, prompt_text: 'unbound answer' });
+    assert.ok(unbound.isError && /dialog_id/.test(unbound.text));
+    assert.equal(first(await c.call('handle_dialog', { session: s, accept: true, dialog_id: current.dialog_id })).answered.dialog_id, current.dialog_id);
     assert.match((await c.call('read', { session: s, mode: 'text' })).text, /prompt=anon/);
     await c.call('click', { session: s, selector: '#prompt' });
     await c.call('handle_dialog', { session: s, accept: false });
@@ -239,8 +244,10 @@ test('console_messages and network_requests: read-only, masked, no bodies or hea
   });
 
   await t.test('network: url, method, status, type, size, timing; no bodies or headers; credential parameters masked', async () => {
-    const r = await c.call('network_requests', { session: s });
-    assert.equal(r.isError, false, r.text);
+    const r = await until(async () => {
+      const result = await c.call('network_requests', { session: s });
+      return !result.isError && first(result).entries.some((e) => e.url.endsWith('/refused') && e.state === 'failed') && result;
+    });
     const out = first(r).entries;
     const items = out.find((e) => e.url.includes('/api/items'));
     assert.ok(items, r.text);
@@ -253,7 +260,7 @@ test('console_messages and network_requests: read-only, masked, no bodies or hea
     assert.match(items.url, /q=shoes&access_token=\[masked\]&page=2$/);
     assert.ok(!r.text.includes('abc123secret') && !r.text.includes('never-shown') && !r.text.includes('"items"'));
     assert.equal(out.find((e) => e.url.endsWith('/api/missing')).status, 404);
-    assert.equal(out.find((e) => e.url.includes('.invalid/refused'))?.state, 'failed');
+    assert.equal(out.find((e) => e.url.endsWith('/refused'))?.state, 'failed');
     assert.ok(!out.some((e) => e.url.endsWith('/pixel.png')), 'a static resource that loaded is left out by default');
     assert.ok(first(await c.call('network_requests', { session: s, include_static: true })).entries.some((e) => e.url.endsWith('/pixel.png')));
     const f = first(await c.call('network_requests', { session: s, filter: '/API/' })).entries;
