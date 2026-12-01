@@ -787,7 +787,7 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
   async function typeSecretInto(s, page, l, a, call, until, from) {
     const checkTab = () => {
       stillOn(call);
-      if (s.page !== page || page.isClosed()) throw coded('TARGET_CHANGED', 'the selected tab changed; nothing more was done');
+      if (s.disposed || s.page !== page || page.isClosed()) throw coded('TARGET_CHANGED', 'the selected tab changed; nothing more was done');
     };
     const kind = await l.evaluate((el) => (el.localName === 'input' ? String(el.type || 'text').toLowerCase() : el.localName === 'textarea' ? 'textarea' : `<${el.localName}>`));
     if (kind.startsWith('<') || NO_SECRET_TYPES.has(kind)) throw new Error(`a secret goes only into a text field (<input> or <textarea>); this element is ${kind.startsWith('<') ? kind : `<input type=${kind}>`}`);
@@ -824,6 +824,7 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
     await verify(undefined, true);
     checkTab();
     let value = await from.take();
+    checkTab();
     // Masked in tab diagnostics and tool results from this point:
     // before it is typed, since the page may show it at once (a dialog, a console line, its URL).
     guardPageSecret(s, value, { textOnly: !from.store });
