@@ -7,8 +7,9 @@
 Off unless `BOSUN_SECRET_STORES` is set; without it there is no new tool, argument, socket or log.
 
 - **Stores.** `file`, `env` and `openbao` (KV v2/v1; also `vault`) adapters, plus experimental read-only
-  `1password` (`op`) and `bitwarden` (`bws`) adapters. OpenBao takes a `token_file` or a single-use
-  `wrapping_token_file` that is unwrapped once on first use (`wrapping_creation_path` checks where it was made).
+  `1password` (`op`) and `bitwarden` (`bws`) adapters. OpenBao takes a `token_file`, read for every request so an
+  OpenBao Agent sink can renew it, or a single-use `wrapping_token_file` that is unwrapped once on first use
+  (`wrapping_creation_path` checks where it was made).
 - **Recipes.** The operator binds a credential to one origin, one field selector, a field type and the destinations
   its form may submit to, for the installation (`recipes`, every full-policy tenant, `{tenant}` in paths) and per
   tenant (`tenants.<name>.recipes`, replacing or removing an installation recipe).
@@ -17,9 +18,13 @@ Off unless `BOSUN_SECRET_STORES` is set; without it there is no new tool, argume
   status. A recipe with `"store": "client"` applies the same checks to a value sent with `secret_create`.
 - **Write-back.** `secret_save` takes `store_target`, `store_key` and `overwrite`: the element's value goes into the
   store (a `0600` file, or a KV entry under check-and-set) instead of a download.
-- **Masking.** A value that came from or went to a store is removed from every text result of its session (also
-  URL-encoded, JSON-escaped, base64 and hex), refused by `secret_reveal` and by `secret_save` to a download, covered
-  in screenshots, and taken out of the page before a human handoff.
+- **Masking.** A value that came from or went to a store is removed from every text result and MCPL push event of
+  its session (also URL-encoded, JSON-escaped, base64 and hex), before a result is cut to `maxChars` and also with
+  `secrets_reveal` on. It is refused by `secret_reveal` and by `secret_save` to a download in any of those forms,
+  covered in screenshots, and taken out of the page before a human handoff. A page that renders it back after it
+  was removed gets no handoff.
+- **Checks.** `secret_fill` checks the field and its form again after the store answered. A `submit_to` path covers
+  itself and the paths below it (`/session` allows `/session/2fa`, not `/session-x`).
 - **Tenant sandbox.** Stores and their tokens stay in the gateway; a worker asks over a Unix socket that answers for
   its own tenant only.
 - **Audit.** `<BROWSER_DATA>/audit/secrets.jsonl` records every resolve, fill and save without values.
@@ -34,8 +39,9 @@ See README "Secret stores" and `docs/design/0.29-secret-stores.md`.
   an origin that stops in the middle of a body ends the request instead of hanging it.
 - **Keepalive:** a page that stops responding ends its visit after a bounded time instead of blocking every tenant's
   keepalive until a restart.
-- **Secrets:** a secret typed with `secret_id` that the page puts into its URL or title (a form that submits with
-  GET) is masked in later results of that session too, not only in the `type` result.
+- **Secrets:** a secret typed with `secret_id` is masked in later results of its session too, not only in the `type`
+  result: a form that submits with GET puts it into the URL, also when it is sent with a later `click`. It stays in
+  memory for that session only, and only for masking: handoff and `secret_reveal` treat it as in 0.28.
 - **Meetings:** a chat message Bosun sent that starts with a time ("14:00: stop recording and wrap up") is no longer
   taken for a participant's objection. An objection deletes the recording and stops the recorder even when the
   deletion marker cannot be written (full disk). Ended meetings are kept 50 per tenant instead of 50 in all.
@@ -55,6 +61,8 @@ See README "Secret stores" and `docs/design/0.29-secret-stores.md`.
 - A keepalive visit whose page stops responding is recorded as `error: visit timed out` and its session is closed
   after navigation (45 s) + load (15 s) + activity (up to 60 s) + 60 s. No setting; visits that complete are
   unaffected.
+- A secret typed with `secret_id` is masked wherever it shows up in later results of the same session (see Fixes),
+  including page text that repeats it. Before, only the `type` result masked it.
 - The tenant proxy no longer forwards an origin's HTTP reason phrase ("OK", "Not Found") on plain-http responses;
   status code, headers and body are unchanged. Browsers do not use it.
 - `macro_run` progress counts finished steps (so `progress` can pass the number of saved steps in a loop, and
