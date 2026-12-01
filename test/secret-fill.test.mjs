@@ -401,6 +401,13 @@ test('0.29 review: no prefix through a cut, submit_to segments, a re-rendering p
       assert.ok(!r.text.includes('clicked-hunter2') && r.text.includes('q=[masked]'), r.text.slice(0, 300));
     }
     assert.deepEqual(svc.manager.guard.values(s), [], 'a typed value is only scrubbed: handoff and reveal stay as in 0.28');
+    // secret_reveal (secrets_reveal on) still shows a value the agent typed itself, as in 0.28.
+    await c.call('navigate', { session: s, url: `${site.base}/login` });
+    const again = (await c.call('secret_create', {})).json();
+    assert.equal((await fetch(again.put_url, { method: 'PUT', body: 'typed-then-revealed' })).status, 201);
+    assert.equal((await c.call('type', { session: s, selector: '#password', secret_id: again.secret_id })).isError, false);
+    const shown = await c.call('secret_reveal', { session: s, selector: '#password' });
+    assert.equal(shown.json().value, 'typed-then-revealed', shown.text);
     await c.call('session_close', { session: s });
   });
 });

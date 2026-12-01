@@ -286,12 +286,13 @@ export class SecretGuard {
     for (const x of this.bySession.values()) if (x.tenant === tenant) for (const f of x.held) if (String(text).includes(f)) return true;
     return false;
   }
-  scrub(tenant, text) {
+  // storeOnly: only values from a store (secret_reveal shows what the agent typed with secret_id, as in 0.28).
+  scrub(tenant, text, { storeOnly = false } = {}) {
     if (!this.bySession.size || typeof text !== 'string') return text;
     let out = text;
     for (const x of this.bySession.values()) {
       if (x.tenant !== tenant) continue;
-      for (const f of [...x.forms].sort((a, b) => b.length - a.length)) if (out.includes(f)) out = out.split(f).join('[masked]');
+      for (const f of [...(storeOnly ? x.held : x.forms)].sort((a, b) => b.length - a.length)) if (out.includes(f)) out = out.split(f).join('[masked]');
     }
     return out;
   }

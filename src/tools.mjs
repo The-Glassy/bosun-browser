@@ -478,7 +478,7 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
   // Values that came from or went to a secret store (stores/index.mjs SecretGuard): taken out of every text a tool
   // returns or throws, whatever the page did with them. Nothing is held unless a store was used.
   const guard = manager.guard ?? null;
-  const scrubbed = (r) => (guard && Array.isArray(r?.content) ? { ...r, content: r.content.map((c) => (c?.type === 'text' ? { ...c, text: guard.scrub(tenant, c.text) } : c)) } : r);
+  const scrubbed = (r, opts) => (guard && Array.isArray(r?.content) ? { ...r, content: r.content.map((c) => (c?.type === 'text' ? { ...c, text: guard.scrub(tenant, c.text, opts) } : c)) } : r);
   const tool = (name, desc, shape, fn) => {
     if (ephemeral && !EPHEMERAL_TOOLS.has(name)) return server.tool(name, NOT_ALLOWED, {}, async () => { throw new Error(`${name}: ${NOT_ALLOWED}`); });
     handlers.set(name, { fn, schema: z.object(shape) });
@@ -487,7 +487,7 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
       if (conn.inflight >= cfg.maxInflight) throw new Error(`too many concurrent requests on this connection (max ${cfg.maxInflight})`);
       conn.inflight++;
       try {
-        return scrubbed(limitMs ? await withDeadline(name, limitMs, () => fn(a, extra)) : await fn(a, extra));
+        return scrubbed(limitMs ? await withDeadline(name, limitMs, () => fn(a, extra)) : await fn(a, extra), { storeOnly: name === 'secret_reveal' });
       } catch (e) { throw new Error(guard ? cleanError(guard.scrub(tenant, String(e?.message || e))) : cleanError(e)); } finally { conn.inflight--; }
     });
   };
