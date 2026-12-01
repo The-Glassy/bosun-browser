@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.29.0 (Unreleased)
+## 0.29.0 (2026-12-01)
 
 ### New (opt-in): secret stores
 
