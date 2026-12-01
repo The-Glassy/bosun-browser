@@ -62,7 +62,8 @@ See README "Secret stores" and `docs/design/0.29-secret-stores.md`.
   after navigation (45 s) + load (15 s) + activity (up to 60 s) + 60 s. No setting; visits that complete are
   unaffected.
 - A secret typed with `secret_id` is masked wherever it shows up in later results of the same session (see Fixes),
-  including page text that repeats it. Before, only the `type` result masked it.
+  including page text that repeats it and `read` with `secrets_reveal` on; `secret_reveal` still shows it. Before,
+  only the `type` result masked it.
 - The tenant proxy no longer forwards an origin's HTTP reason phrase ("OK", "Not Found") on plain-http responses;
   status code, headers and body are unchanged. Browsers do not use it.
 - `macro_run` progress counts finished steps (so `progress` can pass the number of saved steps in a loop, and
