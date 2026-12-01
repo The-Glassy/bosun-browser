@@ -29,6 +29,8 @@ For agents: [skills/bosun-browser/SKILL.md](skills/bosun-browser/SKILL.md) is a 
   `secret_settings_get` / `secret_settings_set`, `upload_create` / `upload` (unless `FEATURES_UPLOADS=0`),
   `download_wait` / `downloads` (tenants with download hosts), `download_get` (browser downloads and saved secrets),
   `macro_save` / `macro_list` / `macro_get` / `macro_delete` / `macro_run`,
+  `handle_dialog`, `tabs`, `fill_form`, `pdf_save`, `console_messages` / `network_requests` (0.30, see
+  [Tabs, dialogs, forms, PDF and page logs](#tabs-dialogs-forms-pdf-and-page-logs-030)),
   and (unless `FEATURES_MEETINGS=0`) `meeting_join` /
   `meeting_status` / `meeting_chat_read` / `meeting_chat_send` / `meeting_stop_recording` /
   `meeting_leave` / `meeting_recording_delete` / `recording_get`.
@@ -147,7 +149,9 @@ for host requirements, egress, and the `bosun migrate-data` command.
 | `MAX_SESSIONS` | 3 | sessions per worker, or across all tenants in shared mode |
 | `MAX_SESSIONS_PER_TENANT` | `MAX_SESSIONS` | |
 | `IDLE_TIMEOUT_SEC` | 900 | close sessions unused this long (`0` = never; a session in handoff is never idle) |
-| `MAX_PAGES_PER_SESSION` | 5 | popups beyond this are closed |
+| `MAX_PAGES_PER_SESSION` | 5 | popups beyond this are closed (sessions Bosun opens itself: keepalive visits, meetings) |
+| `MAX_TABS_PER_TENANT` | 8 | tabs the sessions a tenant opened with `session_open` may have together (every session counts at least one); more are closed as they open |
+| `DIALOG_TIMEOUT_SEC` | 30 | how long a JavaScript dialog waits for `handle_dialog` before it is dismissed (1–600) |
 | `SESSION_COOKIES_MAX_AGE_DAYS` | `30` | maximum age of a saved session-cookie snapshot (1–3650 days); older files are deleted on open |
 | `KEEPALIVE` | `1` | `0` = don't run scheduled keepalive visits (schedules are kept) |
 | `TZ` | `Europe/Vienna` | time zone for keepalive quiet hours and transcript quotas |
@@ -367,6 +371,69 @@ the element did not become clickable within 15 s: it is disabled
 `read { selector }`, `wait_for { selector | text }`, a macro's `assert` and a keepalive's `logged_in_check` also go
 by the first visible match.
 
+## Tabs, dialogs, forms, PDF and page logs (0.30)
+
+Sessions opened with `session_open` follow their tabs, hold the page's JavaScript dialogs for the agent, and keep a
+read-only log of what their pages print to the console and request. Sessions Bosun opens for itself (keepalive
+visits, meetings) are unchanged: their popups beyond the cap are closed and dialogs are dismissed at once.
+
+**Notices.** What happens on the page between calls is reported in the next result of the session, as one more text
+part `{"notices": [...]}`: `tab_opened` (index, url, opened_by), `tab_closed` (and which tab is selected now, or why
+a tab was closed at once), `dialog_opened`, `dialog_dismissed` (with the reason).
+
+**Dialogs.** An `alert`, `confirm`, `prompt` or `beforeunload` dialog waits for `handle_dialog { session, accept,
+prompt_text? }` (accept true = OK, false = Cancel; a prompt without `prompt_text` gets its default). A call during
+which the page opens one (a `click` on a button that asks "Are you sure?") answers with `{dialog: {tab, type, message,
+default_value?, dismissed_in_sec}, url, note}` instead of its usual result; what it started finishes once the dialog
+is answered (a step it has not reached yet is not done: its call is over). Page tools on that tab are refused with
+`DIALOG_OPEN` until then; `tabs`, `handle_dialog`, `sessions` and the logs still work. A handoff is refused while a
+dialog is open in any tab of the session. A dialog nobody answers within `DIALOG_TIMEOUT_SEC` (30 s) is dismissed and reported. During
+a human handoff dialogs are dismissed at once and unread (the live view does not show them, and they may echo what
+the person types), as before. Dialog texts are masked like `read` text, including the session's secrets.
+
+**Tabs.** A page that opens a tab (popup, `target=_blank`) adds it to the session; the selection stays where it is.
+`tabs { session }` lists them (index, url, title, selected, opened_by, dialog); `tabs { action: "select", index }`
+makes every page tool (and a later handoff) act on that tab; `tabs { action: "close", index }` closes one (the last
+one goes with `session_close`). When the selected tab closes (the page calls `window.close()`), the tab that opened
+it is selected, else the newest. At most `MAX_TABS_PER_TENANT` (8) tabs across a token's sessions; more are closed as
+they open, with a notice. Masking (read, screenshot, the handoff
+scrub of store-filled values, the clearing of credential fields after a handoff) covers every tab. While a human has
+the session, a popup the handed-over tab opens (a "Sign in with …" window) is selected and the live view moves to it;
+when it closes, the view goes back.
+
+**Forms.** `fill_form { session, fields: [{target, value | secret_id}] }` fills several fields in order: a text field
+as `type` fills it, a `<select>` by option label (or value), a checkbox or switch with `true`/`false`, a radio button
+with `true` (a styled checkbox whose input is hidden is clicked through its visible label). A password goes in as
+`secret_id` under every rule of `type` with `secret_id`. It stops at the first field that fails and says which one,
+what was filled before it and what was not tried. Submit with `click` afterwards.
+
+**PDF.** `pdf_save { session, filename?, format?, landscape?, print_background? }` prints the selected tab (print
+layout, A4 by default). Chromium engines only: `chromium` and `patchright`. A `camoufox` session is refused with
+`PDF_UNSUPPORTED_ENGINE`. There is no fallback that re-renders the page in another browser: that browser would have
+neither the session's cookies nor its exit and allowlist, so it would print a different page through a different
+route. Open the page in a chromium session instead. Sensitive fields and secret values are covered as in
+`screenshot`: their text is printed as discs on black (set through the CSSOM, so a page's Content-Security-Policy does
+not block it), so it is neither visible nor extractable from the PDF; a document title and link targets that hold
+one are masked too; the page's own styles, title and links are restored afterwards. Like screenshot masking, the mark
+errs on the safe side: a secret in the page's `<title>` covers the whole page.
+A full-policy token gets the file like a download (`download_id`, `download_get`, the download TTL and quota,
+`DOWNLOAD_MAX_BYTES`), also without download hosts; an ephemeral token gets it in the result as an embedded
+`application/pdf` resource (up to 5 MB) and nothing is written to disk.
+
+**Console and network (read-only).** `console_messages { session, since?, level?, tab?, limit? }` returns console
+messages and uncaught page errors, `{seq, at, tab, level, text, source}`, oldest first; `level` error, warning, info
+(default: info and more severe) or debug. `network_requests { session, since?, filter?, tab?, include_static?, limit? }`
+returns `{seq, at, tab, method, url, type, state, status, content_type, size, ms, error}`; images, fonts, scripts and
+styles that loaded fine are left out unless `include_static`. `since` is the last `seq` you have. Each tab keeps the
+last 500 messages and 1000 requests (closed tabs too, the last 4 of them), each text or URL up to 4 KB. Nothing is
+recorded while a human has the session (handoff): the log notes how many entries it left out. There are **no bodies and no headers**
+except the content type, and nothing on the page is run, intercepted or changed. Texts and URLs are masked: secret
+formats, the values of the pages' sensitive fields, every secret used in the session, credentials in URLs and the
+values of credential-like query parameters (`token`, `code`, `key`, `sig`, `session`, `state`, …). `filter` matches
+the masked URL, so it cannot be used to find out a masked value. `size` is the body as received (compressed or
+chunked). Patchright keeps the console API off so that pages cannot detect it: on `patchright` only the browser's own
+messages (failed loads) appear, and the result says so. These two tools are not available to ephemeral tokens.
+
 ## Uploading files
 
 Two calls and a `curl` between them:
@@ -466,6 +533,11 @@ type { session, selector: "#password", secret_id: "s9c…", submit: true }
 - **Password fields only, unless you say otherwise.** The field must be an `<input type=password>`. For an OTP, an
   e-mail address or a user name pass `allow_non_password: true`; any text `<input>` or `<textarea>` then takes it.
   Checkboxes, buttons, file inputs and non-inputs are refused. A refusal before the fill leaves the secret unused.
+- **Visible and editable (0.30).** Before the secret is taken, the field must be one a person could see and edit:
+  not `display: none` (itself or an enclosing element), `visibility: hidden`, opacity 0, inert, smaller than 2×2 px,
+  clipped away or outside the page, disabled or read-only. A field that is only there hidden (the password step of a
+  two-step login before "Next") is refused with `TARGET_NOT_VISIBLE` (or `TARGET_NOT_EDITABLE`) after up to 5 s for it
+  to be shown (fading in, a slow "Next"); the secret stays unused, and the log line says so. The same holds for `fill_form`.
 - **Masked afterwards.** A field Bosun typed a secret into counts as a credential field from then on, whatever its
   type or label: by default `read` shows `[masked]` for it (and for the value wherever else it appears in the page dump),
   `screenshot` blacks it out, and it is cleared after a handoff that ends with Give up, like a password field.
@@ -563,7 +635,9 @@ element of the top-level document; that it is an enabled, writable field of the 
 `password`); and that the field's form, and every `formaction` button of it, submits to a `submit_to` destination
 (default: the recipe's origin; a `submit_to` path covers itself and the paths below it). Only then is the store
 asked, and once it has answered the field and its form are checked again. A refusal says which check failed and what
-Bosun saw (the page's origin, the field's type), and types nothing.
+Bosun saw (the page's origin, the field's type), and types nothing. Since 0.30 the field must also be **visible and
+editable** before the store is asked: a two-step login that keeps the password field hidden until "Next" gets
+`TARGET_NOT_VISIBLE` (the audit line says so, and the store is not read); call `secret_fill` again after "Next".
 
 **After the fill**, for as long as the session is open, the value is taken out of every text Bosun returns to that
 tenant, also URL-encoded, JSON-escaped, base64 and hex: in `read` (with `secrets_reveal` on as well, and before the
@@ -1653,7 +1727,9 @@ BROWSER_EPHEMERAL_MAX_SESSIONS=2             # default
 With policy `ephemeral` the server enforces, not just hides:
 
 - `tools/list` shows only `session_open`, `session_close`, `navigate`, `read`, `click`, `type`, `select`, `press`,
-  `hover`, `back`, `wait_for`, `screenshot`, `sessions`, `macro_list`, `macro_get` and `macro_run` (a macro's steps hold
+  `hover`, `back`, `wait_for`, `screenshot`, `sessions`, `handle_dialog`, `tabs`, `fill_form` (without `secret_id`),
+  `pdf_save` (the PDF comes back in the result, nothing is written to disk), `speech_settings_get`, `recording_get`,
+  `macro_list`, `macro_get` and `macro_run` (a macro's steps hold
   to the same set. In shared mode, `BROWSER_MACRO_SOURCE` can point at another tenant's macros. See [Macros](#macros)). Any other tool answers `not allowed for this token`, whatever its
   arguments; its handler is never wired up for the connection.
 - `session_open` refuses `profile` ("profiles are not allowed for this token") and any engine but the default

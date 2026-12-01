@@ -163,8 +163,8 @@ test('browser crash: sessions are dropped and the next open relaunches', async (
   }
 });
 
-test('page-opened popups are capped per session', async () => {
-  const s2 = await startBosun({ MAX_PAGES_PER_SESSION: '3' });
+test('page-opened popups are capped (an agent session: MAX_TABS_PER_TENANT across the tenant\'s sessions)', async () => {
+  const s2 = await startBosun({ MAX_TABS_PER_TENANT: '3' });
   try {
     const c = await connect(s2);
     const id = await c.open();

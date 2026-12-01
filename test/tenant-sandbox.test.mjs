@@ -345,3 +345,49 @@ test('secret stores stay in the gateway: a sandboxed worker fills through its ow
     assert.deepEqual(inspectSandbox(sandbox, tenant, [entry, audit], port).seen, ['ENOENT', 'ENOENT'], `${tenant}'s sandbox sees neither the store nor the audit log`);
   }
 });
+
+test('0.30 in a sandboxed worker: dialogs, tabs, fill_form, pdf_save (download_get) and the page logs', { skip, timeout: 90_000 }, async (t) => {
+  const origin = http.createServer((req, res) => {
+    const p = req.url.split('?')[0];
+    const pages = {
+      '/': `<title>Sandbox 0.30</title><p id="out">none</p><input id="name"><select id="pick"><option>one</option><option>two</option></select>
+        <button id="ask" onclick="document.getElementById('out').textContent = 'answer=' + confirm('Sure?')">ask</button>
+        <button id="pop" onclick="window.open('/second')">pop</button><script>console.warn('sandbox warning'); fetch('/api?token=hidden-123')</script>`,
+      '/second': '<title>Second</title><p>second tab</p>',
+    };
+    res.writeHead(pages[p] ? 200 : 404, { 'content-type': 'text/html' });
+    res.end(pages[p] ?? 'no');
+  });
+  const port = await listen(origin);
+  t.after(() => closeServer(origin));
+  const host = `127.0.0.1:${port}`, web = `http://${host}`;
+  const svc = await startBosun({
+    BOSUN_TENANT_SANDBOX: 'on', BOSUN_ALLOW_UNSAFE_SHARED: '0', ENGINE: 'chromium', FEATURES_ENGINES: 'chromium', CHROMIUM_SANDBOX: '1', HEADLESS: '1', KEEPALIVE: '0',
+    BROWSER_TENANT_ALLOW: `alice=${host}`, DIALOG_TIMEOUT_SEC: '20',
+  });
+  t.after(() => svc.stop());
+  const a = await connect(svc, TOKEN);
+  t.after(() => a.close());
+  const { session } = await assertOk(a, 'session_open', {});
+  await assertOk(a, 'navigate', { session, url: `${web}/` });
+  const asked = await assertOk(a, 'click', { session, selector: '#ask' });
+  assert.equal(asked.dialog.type, 'confirm');
+  assert.match((await a.call('read', { session, mode: 'text' })).text, /dialog is open/);
+  await assertOk(a, 'handle_dialog', { session, accept: true });
+  assert.match((await a.call('read', { session, mode: 'text' })).text, /answer=true/);
+  await assertOk(a, 'fill_form', { session, fields: [{ selector: '#name', value: 'Ada' }, { selector: '#pick', value: 'two' }] });
+  await assertOk(a, 'click', { session, selector: '#pop' });
+  await until(async () => (await assertOk(a, 'tabs', { session })).tabs.length === 2, 10_000);
+  await assertOk(a, 'tabs', { session, action: 'select', index: 1 });
+  assert.match((await a.call('read', { session, mode: 'text' })).text, /second tab/);
+  await assertOk(a, 'tabs', { session, action: 'select', index: 0 });
+  const pdf = await assertOk(a, 'pdf_save', { session });
+  const got = await assertOk(a, 'download_get', { download_id: pdf.download_id });
+  const bytes = Buffer.from(await (await fetch(got.get_url)).arrayBuffer());
+  assert.equal(bytes.subarray(0, 5).toString(), '%PDF-');
+  const logs = await assertOk(a, 'console_messages', { session });
+  assert.ok(logs.entries.some((e) => e.level === 'warning' && e.text === 'sandbox warning'));
+  const net = await assertOk(a, 'network_requests', { session });
+  const api = net.entries.find((e) => e.url.includes('/api?'));
+  assert.ok(api && api.url.endsWith('token=[masked]') && api.status === 404, JSON.stringify(net.entries));
+});

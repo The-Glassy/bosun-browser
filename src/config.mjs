@@ -75,7 +75,11 @@ export function loadConfig(env = process.env) {
     secretsRevealEnv: flag(env, 'SECRETS_REVEAL', null),
     shotsPerSession: int(env, 'SHOTS_PER_SESSION', 20, 1, 1000),
     maxInflight: int(env, 'MAX_INFLIGHT', 8, 1, 1000), // concurrent tool calls per connection
-    maxPagesPerSession: int(env, 'MAX_PAGES_PER_SESSION', 5, 1, 100),
+    maxPagesPerSession: int(env, 'MAX_PAGES_PER_SESSION', 5, 1, 100), // sessions without tabs (keepalive visits, meetings)
+    // Tabs of an agent's sessions (tabs.mjs): all the tabs a tenant's sessions hold together; and how long a
+    // JavaScript dialog waits for handle_dialog before it is dismissed.
+    maxTabsPerTenant: int(env, 'MAX_TABS_PER_TENANT', 8, 1, 1000),
+    dialogTimeoutMs: int(env, 'DIALOG_TIMEOUT_SEC', 30, 1, 600) * 1000,
     maxDomNodes: int(env, 'MAX_DOM_NODES', 60000, 100, 10_000_000),
     // Per-call deadline of each tool, ms (src/deadline.mjs): TOOL_TIMEOUT_SEC for all, TOOL_TIMEOUTS per tool.
     toolTimeouts: parseToolTimeouts(env),

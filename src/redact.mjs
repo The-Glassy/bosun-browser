@@ -403,3 +403,78 @@ export function maskText(text, values = []) {
 
 // Credentials in HTTP/SOCKS URLs must never survive errors or launch diagnostics. No secret suffix is retained.
 export const redactUrlCredentials = (text) => String(text).replace(/\b((?:https?|socks5):\/\/)[^\s/]*@/gi, '$1[masked]@');
+
+// Query and fragment parameters whose name says they carry a credential (an OAuth code, a signature, a session id,
+// besides what read masks by name): their values never leave in a URL that the read-only diagnostics report.
+const PARAM_HINT_RE = new RegExp(String.raw`${HINT_WORDS}|\b(?:code|key|apikey|auth|authorization|sig|signature|session|sessionid|sid|jwt|ticket|credentials?|state|nonce|assertion|samlresponse|samlrequest|access ?token|id ?token|refresh ?token|bearer|hash)\b`, 'i');
+const maskParams = (s) => s.replace(/([^&=?#]+)=([^&#]*)/g, (m, k, v) => {
+  let name = k;
+  try { name = decodeURIComponent(k.replace(/\+/g, ' ')); } catch {}
+  return v && PARAM_HINT_RE.test(hintText(name)) ? `${k}=[masked]` : m;
+});
+// A URL as console_messages and network_requests report it: no user:password, no credential-named parameter values,
+// no secret-format value and none of values (what the page shows in sensitive fields); a data: URL by its type and
+// length only. Cut to max characters after masking.
+export function maskUrl(raw, values = [], max = 2000) {
+  let u = String(raw ?? '');
+  const data = /^data:([^,;]*)/i.exec(u);
+  if (data) return `data:${data[1].slice(0, 60) || 'text/plain'},… (${u.length} chars)`;
+  u = redactUrlCredentials(u);
+  const q = u.search(/[?#]/);
+  if (q >= 0) u = u.slice(0, q) + maskParams(u.slice(q));
+  return maskText(u, values).slice(0, max);
+}
+
+// A PDF of the page with the same elements covered that a screenshot masks: sensitive inputs, and every element
+// that shows one of values or a secret-format value. The text there is drawn as discs on black (CSS set through the
+// CSSOM, which a page's Content-Security-Policy does not block), so it is neither visible nor extractable from the
+// PDF; each element's own style attribute is put back afterwards.
+export async function maskedPdf(page, take, values = []) {
+  const css = `${SENSITIVE_CSS},[${MARK_ATTR}]`;
+  const KEEP = 'data-bosun-pdf-style';
+  try {
+    await scan(page, 'mark', values);
+    // The document title and link targets go into the PDF too (metadata, link annotations).
+    const vals = [...values, ...await sensitiveValues(page)];
+    const title = await page.title().catch(() => '');
+    const safeTitle = maskText(title, vals);
+    if (safeTitle !== title) await page.evaluate(([t]) => { window.__bosunPdfTitle = document.title; document.title = t; }, [safeTitle]);
+    await eachFrame(page, ([keep, vals, formats]) => {
+      const re = new RegExp(formats);
+      const all = (root, out = []) => { for (const el of root.querySelectorAll('[href]')) out.push(el); for (const el of root.querySelectorAll('*')) if (el.shadowRoot) all(el.shadowRoot, out); return out; };
+      for (const el of all(document)) {
+        const h = el.getAttribute('href') ?? '';
+        if (re.test(h) || vals.some((v) => v.length >= 3 && h.includes(v))) { el.setAttribute(`${keep}-href`, h); el.setAttribute('href', '#'); }
+      }
+      return [];
+    }, [KEEP, vals, FORMAT_SOURCE]);
+    await eachFrame(page, ([sel, keep]) => {
+      // Open shadow roots too, as the screenshot's locators reach them.
+      const all = (root, out = []) => { for (const el of root.querySelectorAll('*')) { if (el.matches(sel)) out.push(el); if (el.shadowRoot) all(el.shadowRoot, out); } return out; };
+      for (const el of all(document)) {
+        el.setAttribute(keep, el.hasAttribute('style') ? `=${el.getAttribute('style')}` : 'none');
+        for (const [k, v] of [['-webkit-text-security', 'disc'], ['color', '#000'], ['-webkit-text-fill-color', '#000'], ['background', '#000'], ['text-shadow', 'none'], ['caret-color', 'transparent']]) el.style.setProperty(k, v, 'important');
+      }
+      return [];
+    }, [css, KEEP]);
+    return await take();
+  } finally {
+    await eachFrame(page, (keep) => {
+      const all = (root, out = []) => { for (const el of root.querySelectorAll('*')) { if (el.hasAttribute(keep)) out.push(el); if (el.shadowRoot) all(el.shadowRoot, out); } return out; };
+      for (const el of all(document)) {
+        const old = el.getAttribute(keep);
+        el.removeAttribute(keep);
+        // Chromium writes an inline declaration that was touched back as style="" unless it is emptied first.
+        if (old?.startsWith('=')) el.setAttribute('style', old.slice(1)); else { el.setAttribute('style', ''); el.removeAttribute('style'); }
+      }
+      return [];
+    }, KEEP).catch(() => {});
+    await eachFrame(page, (keep) => {
+      const all = (root, out = []) => { for (const el of root.querySelectorAll(`[${keep}-href]`)) out.push(el); for (const el of root.querySelectorAll('*')) if (el.shadowRoot) all(el.shadowRoot, out); return out; };
+      for (const el of all(document)) { el.setAttribute('href', el.getAttribute(`${keep}-href`)); el.removeAttribute(`${keep}-href`); }
+      return [];
+    }, KEEP).catch(() => {});
+    await page.evaluate(() => { if (window.__bosunPdfTitle !== undefined) { document.title = window.__bosunPdfTitle; delete window.__bosunPdfTitle; } }).catch(() => {});
+    await scan(page, 'unmark').catch(() => {});
+  }
+}

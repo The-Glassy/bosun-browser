@@ -585,7 +585,16 @@ export function createLiveView({ port = 0, host = '127.0.0.1', baseUrl = null, s
       h.timer = setTimeout(() => finish(h, 'handoff-timeout'), ttl);
       h.timer.unref?.();
       handoffs.set(token, h);
-      return { token, url: `${base}/v/${token}`, expiresAt: h.expiresAt, wait, cancel: () => finish(h, 'cancelled'), get drainFailed() { return h.drainFailed; } };
+      // setPage: the session selected another tab (a popup the human opened, or the tab closed): the viewer is let go
+      // (its input drained, its stream stopped) and reconnects by itself to the new page.
+      const setPage = (p) => {
+        if (h.done || h.page === p) return;
+        h.page = p;
+        h.lastFrame = null;
+        h.mouse = null;
+        if (h.viewer) teardown(h, h.viewer);
+      };
+      return { token, url: `${base}/v/${token}`, expiresAt: h.expiresAt, wait, cancel: () => finish(h, 'cancelled'), setPage, get drainFailed() { return h.drainFailed; } };
     },
     get size() { return handoffs.size; },
     get port() { return srv.address()?.port; },
