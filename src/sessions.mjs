@@ -4,7 +4,7 @@ import crypto from 'crypto';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { clearSensitive, installTracker, notePasswords, passwordTracker } from './redact.mjs';
+import { clearSensitive, installTracker, notePasswords, passwordTracker, scrubValue } from './redact.mjs';
 import { createEngines, claimProfile, unclaimProfile, recordProfileUse, readProfileMeta } from './engines.mjs';
 import { NOT_ALLOWED, PROFILES_REFUSED, policyOf } from './auth.mjs';
 import { allowFor, allowsUrl } from './allow.mjs';
@@ -487,12 +487,28 @@ export class SessionManager {
       if (s.handoff) return s.handoff;
       s.gen++;
       await notePasswords(s.page).catch(() => {});
+      // What a secret store put into this page is taken out of it before a person sees it: the live view shows
+      // pixels, and a viewer could switch a password field to plain text. No handoff if that cannot be done.
+      // A page that renders the value back (its own state still holds it) is scrubbed again; if it is back after
+      // that, the handoff is refused.
+      const guarded = this.guard?.values(s.id) ?? [];
+      const scrub = (v) => Promise.race([scrubValue(s.page, v).then((hits) => hits.flat().length, () => -1), sleep(5000).then(() => -1)]);
+      for (const v of guarded) if ((await scrub(v)) < 0) throw new Error('could not take the store-filled secret out of the page before the handoff; navigate away from the page (or close the session) and ask again');
+      if (guarded.length) {
+        await sleep(300);
+        for (const v of guarded) if ((await scrub(v)) !== 0) { await scrub(v); throw new Error('the page put the store-filled secret back after it was taken out; no handoff on this page: navigate away from it (or close the session) and ask again'); }
+      }
       const h = this.live.start(s.page, reason, { ttlMs: this.cfg.handoffTtlMs, driver: s.cdp ? 'cdp' : 'playwright' });
       s.handoff = h;
       // settled: resolves with the status once the session is usable by the agent again.
       s.lastHandoff = null;
       // While the human works, keep noting password inputs (new pages, new fields) before they can be revealed.
-      const poll = setInterval(() => { if (!s.disposed) notePasswords(s.page).catch(() => {}); }, NOTE_POLL_MS);
+      const poll = setInterval(() => {
+        if (s.disposed) return;
+        notePasswords(s.page).catch(() => {});
+        // A value a secret store filled stays out of the page while the human has it (a re-render may bring it back).
+        for (const v of this.guard?.values(s.id) ?? []) scrubValue(s.page, v).catch(() => {});
+      }, NOTE_POLL_MS);
       poll.unref();
       h.wait.finally(() => clearInterval(poll));
       // The human may have got past a bot check: earlier navigation history no longer says anything about a loop.
@@ -563,6 +579,7 @@ export class SessionManager {
     s.disposed = true;
     s.closeReason = reason;
     this.sessions.delete(s.id);
+    this.guard?.drop(s.id);
     this.closed.set(s.id, { owner: s.owner, reason });
     if (this.closed.size > 200) this.closed.delete(this.closed.keys().next().value);
     if (s.handoff) s.handoff.cancel();
