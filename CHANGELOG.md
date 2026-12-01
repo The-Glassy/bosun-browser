@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.30.0 (unreleased)
+
+### New: dialogs, tabs, several fields at once, PDF, read-only page logs
+
+For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive visits, meetings) are unchanged.
+
+- **`handle_dialog { session, accept, prompt_text? }`.** A JavaScript dialog (alert, confirm, prompt, beforeunload)
+  waits for an answer instead of being dismissed at once by the driver. The call during which it opened returns it
+  (`{dialog: {tab, type, message, default_value?, dismissed_in_sec}}`); otherwise it is a notice in the session's
+  next result. Page tools on its tab are refused with `DIALOG_OPEN` until it is answered. Unanswered, it is
+  dismissed after `DIALOG_TIMEOUT_SEC` (default 30) and reported. During a handoff, dialogs are still dismissed at once.
+- **`tabs { session, action: list|select|close, index? }`.** Popups and `target=_blank` pages become tabs of the
+  session (reported as notices; the selection does not move by itself). Page tools act on the selected tab, and so
+  does a handoff; during a handoff a popup of the handed-over tab is followed by the live view, and its closing hands
+  the view back. Cap: `MAX_TABS_PER_TENANT` (new, 8) across a tenant's agent sessions (`MAX_PAGES_PER_SESSION`
+  still applies to keepalive and meeting sessions). Masking, the handoff scrub and the post-handoff credential
+  clearing cover every tab; a handoff is refused while any tab has a dialog open.
+- **`fill_form { session, fields: [{target, value | secret_id}] }`.** Text fields, `<select>`, checkboxes and
+  switches, radio buttons (a hidden styled checkbox through its label), in order; stops at the first failure and
+  names it. Secrets under every rule of `type` with `secret_id`.
+- **`pdf_save { session, filename?, format?, landscape?, print_background? }`.** Chromium and patchright; camoufox is
+  refused with `PDF_UNSUPPORTED_ENGINE` (no re-rendering in another browser: it would lack the session's cookies,
+  exit and allowlist). Sensitive fields and secret values are printed as discs on black. Kept like a download
+  (`download_get`, same TTL and quota) for full-policy tokens, also without download hosts; returned inline
+  (embedded resource, up to 5 MB) for ephemeral tokens, which write nothing to disk.
+- **`console_messages`** and **`network_requests`** (read-only): per tab, bounded (500 messages, 1000 requests; the
+  last 4 closed tabs kept; nothing recorded during a handoff), `since`, `level`, `filter`, `tab`, `include_static`. URL, method, status, type,
+  content-type, size and timing only: no bodies, no other headers. Secret formats, sensitive field values, the
+  session's secrets, URL credentials and credential-like query parameter values are masked; `filter` matches the
+  masked URL. On patchright only the browser's own console messages exist (it keeps the console API off).
+- **Read-only tokens** (policy `ephemeral`) get `handle_dialog`, `tabs`, `fill_form` (without `secret_id`) and
+  `pdf_save` (inline): 22 tools. Not the console and network logs.
+- Tool counts: a full-policy token has 54 tools (56 with secret recipes); an ephemeral one 22.
+
+### Secrets: the field must be visible first
+
+- `secret_fill`, `type` with `secret_id` and `fill_form` with `secret_id` check that the field is visible and
+  editable **before** the store is asked or the secret is taken: `TARGET_NOT_VISIBLE` / `TARGET_NOT_EDITABLE`, with
+  an audit line (`secret_fill`) or a log line (`type`) that says so. A two-step login (the password field hidden until
+  "Next", as on Zoom) used to have the store read and then fail to type. A field that is only present hidden is
+  waited for 5 s at most (it was 15 s), then refused.
+- A secret typed with `secret_id` is masked in this session's results from the moment it is taken, before it is
+  typed: a page that echoes it at once (a dialog, a console line, a GET URL) shows `[masked]`.
+
+### Behaviour changes
+
+- A page's JavaScript dialogs in agent sessions are no longer dismissed at once (see above); a flow that relied on
+  the automatic dismissal now gets `DIALOG_OPEN` until it answers or `DIALOG_TIMEOUT_SEC` passes.
+- `type` with `secret_id` refuses a field that is only there hidden after 5 s (it used to wait up to 15 s for it to
+  be shown).
+
 ## 0.29.0 (2026-12-01)
 
 ### New (opt-in): secret stores
