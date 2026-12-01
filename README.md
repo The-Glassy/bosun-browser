@@ -574,6 +574,9 @@ events, so a framework that keeps the field's value in its own state drops it to
 the page; the handoff is refused if that fails or the page puts the value back. The same holds for a value written
 with `store_target`.
 
+A session that handles a recipe fill or writes to a save target stops accepting browser downloads for the rest of
+that session. Browser artifacts can contain arbitrary bytes. Use a separate session for ordinary browser exports.
+
 | | Installation level | Tenant level |
 | --- | --- | --- |
 | Stores | `stores` | – (a recipe names the store it reads) |
