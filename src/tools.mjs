@@ -451,7 +451,7 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
   const server = new McpServer({ name: 'bosun', version: VERSION }, { capabilities: ephemeral ? {} : { experimental: { mcpl: MANIFEST } } });
   // MCPL push events (needs-human) for this tenant, once the host has granted them.
   if (manager.events && !ephemeral) {
-    const mcpl = mcplConnection(server.server, { bus: manager.events, tenant });
+    const mcpl = mcplConnection(server.server, { bus: manager.events, tenant, scrub: manager.guard ? (text) => manager.guard.scrub(tenant, text) : null });
     const prev = server.server.onclose;
     server.server.onclose = () => { mcpl.close(); prev?.(); };
   }
@@ -488,7 +488,7 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
       conn.inflight++;
       try {
         return scrubbed(limitMs ? await withDeadline(name, limitMs, () => fn(a, extra)) : await fn(a, extra));
-      } catch (e) { throw new Error(guard ? guard.scrub(tenant, cleanError(e)) : cleanError(e)); } finally { conn.inflight--; }
+      } catch (e) { throw new Error(guard ? cleanError(guard.scrub(tenant, String(e?.message || e))) : cleanError(e)); } finally { conn.inflight--; }
     });
   };
 
@@ -552,6 +552,9 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
       const sel = a.selector ? s.page.locator(a.selector) : null;
       const root = !sel ? s.page.locator('body') : (await sel.filter({ visible: true }).count()) ? sel.filter({ visible: true }).first() : sel.first();
       let values, out, total;
+      // Values a secret store filled into this tenant's sessions: masked even with secrets_reveal, and taken out of the
+      // whole text before it is cut to maxChars (a cut inside one would leave a prefix that no longer matches).
+      const guarded = guard?.active(tenant) ? guard.forTenant(tenant) : null;
       if ((a.mode || 'a11y') === 'a11y') {
         if (!a.selector) {
           const nodes = await countNodes(s.page, cfg.maxDomNodes);
@@ -562,9 +565,10 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
         if (!reveal) values = await sensitiveValues(s.page);
       } else {
         if (!reveal) values = await sensitiveValues(s.page);
-        [total, out] = await readText(root, max, values, false, reveal);
+        [total, out] = await readText(root, guarded ? Number.MAX_SAFE_INTEGER : max, guarded && !reveal ? [...values, ...guarded.values] : values, false, reveal);
       }
       if (!reveal) out = maskText(out, values);
+      if (guarded) out = guard.scrub(tenant, out);
       const info = await pageInfo(s.page);
       const result = `url: ${info.url}\ntitle: ${info.title}\nchars: ${total}${total > max ? ` (truncated to ${max})` : ''}\n\n${out.slice(0, max)}`;
       return ok(reveal ? result : maskText(result, values));
@@ -660,8 +664,9 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
       if (a.submit) { await recheck(call); await l.press('Enter', { timeout: a.timeoutMs === undefined ? 15000 : left(until) }); await page.waitForTimeout(1500); }
       const info = await pageInfo(page);
       // A form that submits with GET puts what was typed into the URL, where every later result (read, click,
-      // sessions) would repeat it: then the value is kept, in memory and for this session only, to mask it there.
-      if (guard && forms.some((f) => info.url.includes(f) || info.title.includes(f))) guard.add(tenant, s.id, value);
+      // sessions) would repeat it, also when the agent submits with a click later: the value is kept, in memory and
+      // for this session only, to mask it there. A value from a store is guarded already (fillRecipe).
+      if (guard && !from.store) guard.add(tenant, s.id, value, { textOnly: true });
       from.log?.(Buffer.byteLength(value));
       return { ...info, url: hide(info.url), title: hide(info.title), secret: from.done };
     } catch (e) {
@@ -677,6 +682,8 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
   const store = !ephemeral ? manager.secretStores?.forTenant(tenant) ?? null : null;
   const recipes = store?.enabled ? store.list() : null;
   const coded = (code, message) => Object.assign(new Error(message), { code });
+  // A submit_to path covers itself and what lies below it: /session allows /session and /session/x, not /session-x.
+  const underPath = (p, base) => p === base || p.startsWith(base.endsWith('/') ? base : `${base}/`);
   // The page is the recipe's: its top-level origin (scheme, host and port, exactly) and path.
   const recipePlace = (page, r) => {
     let u = null;
@@ -714,18 +721,27 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
       if (n !== 1) throw coded(n ? 'TARGET_NOT_UNIQUE' : 'TARGET_NOT_FOUND', `recipe ${r.name}: its field selector matches ${n} elements on this page (exactly one is required). Nothing was filled.`);
       const l = await all.elementHandle({ timeout: left(until) });
       try {
-        const f = await l.evaluate(fieldFacts);
-        if (!f.top) throw coded('ORIGIN_MISMATCH', `recipe ${r.name}: the field is not in the top-level page. Nothing was filled.`);
-        if (f.kind.startsWith('<') || NO_SECRET_TYPES.has(f.kind)) throw coded('TARGET_NOT_EDITABLE', `recipe ${r.name}: the field is ${f.kind.startsWith('<') ? f.kind : `<input type=${f.kind}>`}, not a text field. Nothing was filled.`);
-        if (r.field_type !== 'any' && f.kind !== r.field_type) throw coded('FIELD_TYPE', `recipe ${r.name} fills ${r.field_type === 'textarea' ? 'a <textarea>' : `<input type=${r.field_type}>`}; the field on this page is ${f.kind === 'textarea' ? 'a <textarea>' : `<input type=${f.kind}>`}. Nothing was filled.`);
-        if (!f.editable) throw coded('TARGET_NOT_EDITABLE', `recipe ${r.name}: the field is disabled or read-only. Nothing was filled.`);
-        // Where the form would send the value: every destination it names must be one the recipe allows.
-        const allowed = r.submit_to.map((d) => new URL(d));
-        for (const dest of f.form ? [f.form.action, ...f.form.overrides] : []) {
-          let u = null;
-          try { u = new URL(dest); } catch {}
-          if (!u || !allowed.some((d) => d.origin === u.origin && u.pathname.startsWith(d.pathname))) throw coded('SUBMIT_TARGET', `recipe ${r.name}: the form on this page submits to ${u && /^https?:$/.test(u.protocol) ? u.origin + u.pathname : 'a destination that is not a web address'}, which the recipe does not allow. Nothing was filled.`);
-        }
+        // Steps 4-6 of the design, run before the store is asked and again once it has answered (the page had that
+        // long to change the field or its form): one field for the selector, its type, editable, and every form
+        // destination one that the recipe allows.
+        const checkField = async () => {
+          const count = await all.count();
+          if (count !== 1) throw coded(count ? 'TARGET_NOT_UNIQUE' : 'TARGET_NOT_FOUND', `recipe ${r.name}: its field selector matches ${count} elements on this page (exactly one is required). Nothing was filled.`);
+          if (!(await all.evaluate((el, h) => el === h, l).catch(() => false))) throw coded('TARGET_CHANGED', `recipe ${r.name}: the field was replaced on the page. Nothing was filled.`);
+          const f = await l.evaluate(fieldFacts);
+          if (!f.top) throw coded('ORIGIN_MISMATCH', `recipe ${r.name}: the field is not in the top-level page. Nothing was filled.`);
+          if (f.kind.startsWith('<') || NO_SECRET_TYPES.has(f.kind)) throw coded('TARGET_NOT_EDITABLE', `recipe ${r.name}: the field is ${f.kind.startsWith('<') ? f.kind : `<input type=${f.kind}>`}, not a text field. Nothing was filled.`);
+          if (r.field_type !== 'any' && f.kind !== r.field_type) throw coded('FIELD_TYPE', `recipe ${r.name} fills ${r.field_type === 'textarea' ? 'a <textarea>' : `<input type=${r.field_type}>`}; the field on this page is ${f.kind === 'textarea' ? 'a <textarea>' : `<input type=${f.kind}>`}. Nothing was filled.`);
+          if (!f.editable) throw coded('TARGET_NOT_EDITABLE', `recipe ${r.name}: the field is disabled or read-only. Nothing was filled.`);
+          // Where the form would send the value: every destination it names must be one the recipe allows.
+          const allowed = r.submit_to.map((d) => new URL(d));
+          for (const dest of f.form ? [f.form.action, ...f.form.overrides] : []) {
+            let u = null;
+            try { u = new URL(dest); } catch {}
+            if (!u || !allowed.some((d) => d.origin === u.origin && underPath(u.pathname, d.pathname))) throw coded('SUBMIT_TARGET', `recipe ${r.name}: the form on this page submits to ${u && /^https?:$/.test(u.protocol) ? u.origin + u.pathname : 'a destination that is not a web address'}, which the recipe does not allow. Nothing was filled.`);
+          }
+        };
+        await checkField();
         const out = await typeSecretInto(s, l, { allow_non_password: true, submit: r.submit, timeoutMs: a.timeoutMs }, null, until, {
           take: async () => {
             let v;
@@ -739,8 +755,10 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
             // The store took its time: the page and the field are still the ones that were checked.
             recipePlace(page, r);
             if (!(await l.evaluate((el) => el.isConnected).catch(() => false))) throw coded('TARGET_CHANGED', 'the field left the page before anything was typed');
+            await checkField();
             return v;
           },
+          store: true, // guarded in take(), before anything is typed
           done: r.submit ? 'filled and submitted' : 'filled',
           spent: client ? '(the secret is deleted; call secret_create for a new one)' : '(nothing more was done; the value was not shown to you)',
         });
@@ -828,7 +846,7 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
         if (!a.fullPage) return s.page.screenshot({ ...opt, mask });
         const [w, h] = await s.page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.scrollHeight]);
         return s.page.screenshot({ ...opt, mask, fullPage: true, clip: { x: 0, y: 0, width: Math.min(w, 4000), height: Math.min(h, MAX_SHOT_PX) } });
-      }, guard?.values(s.id) ?? []);
+      }, guard?.active(tenant) ? guard.forTenant(tenant).forms : []);
       const file = await manager.saveShot(s, buf);
       return { content: [{ type: 'image', data: buf.toString('base64'), mimeType: 'image/jpeg' }, { type: 'text', text: file || 'not saved to disk (SAVE_SHOTS=1 enables it)' }] };
     }));
@@ -1251,8 +1269,9 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
             try {
               const values = await sensitiveValues(s.page);
               if (!hadFrames) {
-                const [, text] = await readText(l.filter({ visible: true }).first(), 10000, values, true);
-                if (!hadFrames) matched = text === null ? null : maskText(text, values);
+                const guarded = guard?.active(tenant) ? guard.forTenant(tenant) : null;
+                const [, text] = await readText(l.filter({ visible: true }).first(), guarded ? Number.MAX_SAFE_INTEGER : 10000, guarded ? [...values, ...guarded.values] : values, true);
+                if (!hadFrames) matched = text === null ? null : guarded ? maskText(guard.scrub(tenant, text), values).slice(0, 10000) : maskText(text, values);
               }
             } finally {
               s.page.off('frameattached', frameChanged);

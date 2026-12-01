@@ -313,7 +313,15 @@ export const scrubValue = (page, value) => eachFrame(page, (v) => {
     for (let n = walk.currentNode; n; n = walk.nextNode()) {
       if (n.nodeType === 3) { if (n.nodeValue.includes(v)) { n.nodeValue = n.nodeValue.split(v).join(''); out.push(1); } continue; }
       if (n.shadowRoot) roots.push(n.shadowRoot);
-      if ((n instanceof HTMLInputElement || n instanceof HTMLTextAreaElement) && n.value.includes(v)) { n.value = n.value.split(v).join(''); out.push(1); }
+      if ((n instanceof HTMLInputElement || n instanceof HTMLTextAreaElement) && n.value.includes(v)) {
+        // The prototype's setter and input/change events, so a framework that keeps the field's value in its own
+        // state (React's value tracker) takes the change too and does not write the value back on its next render.
+        const proto = n instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(n, n.value.split(v).join(''));
+        n.dispatchEvent(new Event('input', { bubbles: true }));
+        n.dispatchEvent(new Event('change', { bubbles: true }));
+        out.push(1);
+      }
     }
   }
   return out;

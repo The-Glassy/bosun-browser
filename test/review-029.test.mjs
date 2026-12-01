@@ -280,12 +280,16 @@ test('tenant sandbox: a worker is handed neither the store configuration nor a p
   const env = { BROWSER_TOKENS: `alice:${TOKEN},bob:test-token-bbbbbbbbbbbbbbbb`, WS_PORT: '0', BOSUN_SECRET_STORES: JSON.stringify(doc), ELEVENLABS_API_KEY: 'elevenlabs-key-0123456789' };
   const cfg = loadConfig(env);
   assert.ok(cfg.secretStores.stores.size === 2);
-  const worker = workerConfig(cfg, 'alice', '/state', 'worker-token', null, new Map(), {}, '/run/bosun/relay/secrets');
+  const worker = workerConfig(cfg, 'alice', '/state', 'worker-token', null, new Map(), { elevenlabs: '/run/bosun/relay/elevenlabs' }, '/run/bosun/relay/secrets');
   const wire = serialize(worker).toString('latin1'); // what crosses into the sandbox; it must serialize at all
   assert.equal(worker.secretStores, null);
   assert.equal(worker.secretBroker, '/run/bosun/relay/secrets');
   for (const s of ['bao-token', 'bao.example', 'tenants/alice/x', dir, 'test-token-bbbbbbbbbbbbbbbb', TOKEN]) assert.ok(!wire.includes(s), `the worker configuration carries ${s}`);
-  assert.ok(wire.includes('elevenlabs-key-0123456789'), 'meetings on: the worker speaks to the provider itself');
+  assert.ok(wire.includes('elevenlabs-key-0123456789'), 'meetings on and an ElevenLabs relay: the worker speaks to the provider itself');
+  // 0.28.2: a tenant the operator denies ElevenLabs gets no relay, and then no key either.
+  const denied = workerConfig(loadConfig({ ...env, ELEVENLABS_TENANTS: 'alice' }), 'bob', '/state', 'worker-token', null, new Map(), {}, null);
+  assert.equal(denied.elevenlabs, null, 'ElevenLabs denied: no provider key in the worker');
+  assert.ok(!serialize(denied).toString('latin1').includes('elevenlabs-key-0123456789'));
   const off = workerConfig(loadConfig({ ...env, FEATURES_MEETINGS: '0' }), 'bob', '/state', 'worker-token', null, new Map(), {}, null);
   assert.equal(off.elevenlabs, null, 'meetings off: no provider key in the worker');
   assert.equal(off.secretBroker, null);

@@ -256,20 +256,34 @@ export class SecretStores {
 // the page. This is what makes "the value never reaches the model" hold after the fill, whatever the page does
 // with it (echoes it, puts it into its URL, mirrors it into another field).
 export class SecretGuard {
-  constructor() { this.bySession = new Map(); } // session id -> { tenant, values: Set<string>, forms: Set<string> }
-  add(tenant, session, value) {
+  constructor() { this.bySession = new Map(); } // session id -> { tenant, values, forms (scrubbed), held (refused) }
+  // textOnly: a value typed with secret_id (not from a store): scrubbed from results like the others, but not taken out
+  // of the page before a handoff or refused by secret_reveal/secret_save (that would change what 0.28 does with it).
+  add(tenant, session, value, { textOnly = false } = {}) {
     if (typeof value !== 'string' || value.length < 3) return;
     let x = this.bySession.get(session);
-    if (!x) this.bySession.set(session, x = { tenant, values: new Set(), forms: new Set() });
-    x.values.add(value);
+    if (!x) this.bySession.set(session, x = { tenant, values: new Set(), forms: new Set(), held: new Set() });
+    if (!textOnly) x.values.add(value);
     const b = Buffer.from(value, 'utf8');
-    for (const f of [value, encodeURIComponent(value), new URLSearchParams({ v: value }).toString().slice(2), JSON.stringify(value).slice(1, -1),
-      b.toString('base64'), b.toString('base64').replace(/=+$/, ''), b.toString('base64url'), b.toString('hex')]) if (f.length >= 3) x.forms.add(f);
+    const lowerEscapes = (s) => s.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+    const uri = encodeURIComponent(value), form = new URLSearchParams({ v: value }).toString().slice(2), json = JSON.stringify(value).slice(1, -1);
+    for (const f of [value, uri, lowerEscapes(uri), form, lowerEscapes(form), json, json.replace(/\//g, '\\/'),
+      b.toString('base64'), b.toString('base64').replace(/=+$/, ''), b.toString('base64url'), b.toString('hex'), b.toString('hex').toUpperCase()]) {
+      if (f.length >= 3) { x.forms.add(f); if (!textOnly) x.held.add(f); }
+    }
   }
   drop(session) { this.bySession.delete(session); }
   values(session) { return [...(this.bySession.get(session)?.values ?? [])]; }
+  // The tenant's store values (values) and every encoded form scrub() removes, typed ones included (forms).
+  forTenant(tenant) {
+    const values = new Set(), forms = new Set();
+    for (const x of this.bySession.values()) if (x.tenant === tenant) { x.values.forEach((v) => values.add(v)); x.forms.forEach((f) => forms.add(f)); }
+    return { values: [...values], forms: [...forms] };
+  }
+  active(tenant) { for (const x of this.bySession.values()) if (x.tenant === tenant) return true; return false; }
+  // A store value in any of its encoded forms (secret_reveal and secret_save to a download refuse it).
   holds(tenant, text) {
-    for (const x of this.bySession.values()) if (x.tenant === tenant) for (const v of x.values) if (String(text).includes(v)) return true;
+    for (const x of this.bySession.values()) if (x.tenant === tenant) for (const f of x.held) if (String(text).includes(f)) return true;
     return false;
   }
   scrub(tenant, text) {

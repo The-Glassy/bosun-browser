@@ -41,7 +41,6 @@ See README "Secret stores" and `docs/design/0.29-secret-stores.md`.
   deletion marker cannot be written (full disk). Ended meetings are kept 50 per tenant instead of 50 in all.
   `meeting_recording_delete` before recording started says `recording_disabled: true`.
 - **Macros:** `macro_run` progress notifications only increase.
-- **Tenant sandbox:** a worker no longer receives the ElevenLabs key when meetings are off.
 - The MCP server reports the package version. Tool descriptions: the `live_transcript` fields of `meeting_status`,
   what a one-time URL is, and that `confirm_risky` looks at clicks.
 

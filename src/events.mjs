@@ -282,7 +282,11 @@ const overlaps = (a, b) => { const x = a.split('.'), y = b.split('.'); return x.
 // MCPL on one MCP connection: the manifest is advertised statically (plain MCP clients ignore experimental); the
 // grant comes from featureSets/update. Attaches the connection to the bus once push is allowed for some feature set;
 // each event is only offered for its own feature set.
-export function mcplConnection(server, { bus, tenant }) {
+// scrub: applied to every string of an event before it leaves (values a secret store filled, tools.mjs).
+const scrubDeep = (v, scrub) => (typeof v === 'string' ? scrub(v) : Array.isArray(v) ? v.map((x) => scrubDeep(x, scrub))
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubDeep(x, scrub)])) : v);
+
+export function mcplConnection(server, { bus, tenant, scrub = null }) {
   let grant = null; // {caps: string[], enabled: Set<string>} after a featureSets/update Request
   let detach = null;
   const wantsMcpl = () => !!server.getClientCapabilities()?.experimental?.mcpl;
@@ -315,7 +319,7 @@ export function mcplConnection(server, { bus, tenant }) {
   // was not enabled yet) are offered again.
   const chans = channelSide(server, { bus, tenant, can: (cap) => !!grant && wantsMcpl() && capGranted(grant.caps, cap) });
   const update = (regrant = false) => {
-    if (pushAllowed() && (!detach || regrant)) { detach?.(); detach = bus.attach(tenant, (p) => sink(p)); }
+    if (pushAllowed() && (!detach || regrant)) { detach?.(); detach = bus.attach(tenant, (p) => sink(scrub ? scrubDeep(p, scrub) : p)); }
     else if (!pushAllowed() && detach) { detach(); detach = null; }
     chans.sync(regrant);
   };

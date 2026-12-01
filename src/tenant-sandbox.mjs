@@ -163,8 +163,6 @@ export function workerConfig(cfg, tenant, state, token, live, routes, providerSo
     macroSource: new Map(), egressProxy: null, egressProxies: new Map(), tenantExits: new Map(), sandboxRoutes: routes, providerSockets,
     // No store configuration, token file path or adapter crosses into the sandbox.
     secretStores: null, secretBroker,
-    // The speech provider's key is the installation's: a worker gets it only when it has meetings to use it for.
-    elevenlabs: cfg.features.meetings ? cfg.elevenlabs : null,
   };
 }
 
