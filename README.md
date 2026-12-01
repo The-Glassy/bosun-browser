@@ -561,15 +561,18 @@ secret_save { session, selector: "#new-token", store_target: "generated", store_
 host and port; no wildcards, no subdomains) and, if set, its `path_prefix`; that `selector` matches exactly one
 element of the top-level document; that it is an enabled, writable field of the recipe's `field_type` (default
 `password`); and that the field's form, and every `formaction` button of it, submits to a `submit_to` destination
-(default: the recipe's origin). Only then is the store asked. A refusal says which check failed and what Bosun saw
-(the page's origin, the field's type), and types nothing.
+(default: the recipe's origin; a `submit_to` path covers itself and the paths below it). Only then is the store
+asked, and once it has answered the field and its form are checked again. A refusal says which check failed and what
+Bosun saw (the page's origin, the field's type), and types nothing.
 
 **After the fill**, for as long as the session is open, the value is taken out of every text Bosun returns to that
-tenant, also URL-encoded, JSON-escaped, base64 and hex: in `read` (with `secrets_reveal` on as well), in the URL and
-title of every result, in `sessions`, macro results and errors. `secret_reveal` and `secret_save` to a download
-refuse an element that holds it. Screenshots cover it wherever the page shows it. Before a human handoff the value is
-removed from the page, and the handoff is refused if that fails. The same holds for a value written with
-`store_target`.
+tenant, also URL-encoded, JSON-escaped, base64 and hex: in `read` (with `secrets_reveal` on as well, and before the
+text is cut to `maxChars`), in the URL and title of every result, in `sessions`, macro results, errors and MCPL push
+events. `secret_reveal` and `secret_save` to a download refuse an element that holds it in any of those forms.
+Screenshots cover it wherever the page shows it. Before a human handoff the value is removed from the page (with input
+events, so a framework that keeps the field's value in its own state drops it too) and kept out while the person has
+the page; the handoff is refused if that fails or the page puts the value back. The same holds for a value written
+with `store_target`.
 
 | | Installation level | Tenant level |
 | --- | --- | --- |
@@ -593,7 +596,8 @@ write `["*"]` for any page), `overwrite` (default false: an existing entry is an
 | `1password` | `op read op://<path>/<field>` | – | `command`, `token_file`, `timeout_ms`. Experimental: tested against a stand-in CLI only |
 | `bitwarden` | `bws secret get <id>` → `value` | – | as above. Experimental |
 
-`wrapping_token_file` holds a single-use OpenBao response-wrapping token (e.g. from
+`token_file` is read for every request, so an OpenBao Agent (or anything else that renews the token) can replace a
+short-lived token in place. `wrapping_token_file` holds a single-use OpenBao response-wrapping token (e.g. from
 `bao token create -wrap-ttl=5m -policy=bosun`). Bosun unwraps it once, on first use, and keeps the real token in
 memory only; with `wrapping_creation_path` it first checks where the wrapping token was created. A spent or foreign
 wrapping token is an error, which is how a copied file is noticed. Give the token a policy limited to the paths the
