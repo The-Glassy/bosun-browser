@@ -170,17 +170,21 @@ test('zero retention off: not asked for and reported false; another model; no wo
 
 test('requests at once, finals in the order of their segments', async () => {
   let open = 0, most = 0;
+  // Requests on separate connections may reach the stand-in in any order: each answer names its segment by the size
+  // of its audio (the segments get longer one by one), not by when it arrived.
   const or = await fake(async (r, n) => {
     open++; most = Math.max(most, open);
     // The first answer comes last.
     await new Promise((ok) => setTimeout(ok, n === 1 ? 400 : 50));
     open--;
-    return { json: { text: `segment ${n}` } };
+    return { json: { text: String(Buffer.from(r.json.input_audio.data, 'base64').length) } };
   });
   const { t, ev, src } = live(or);
-  src.stream.write(talk([0.5, 0.5, 0.5, 0.5, 0.5], 0.8));
+  src.stream.write(talk([0.4, 0.5, 0.6, 0.7, 0.8], 0.8));
   await until(() => ev.final.length === 5, 5000);
-  assert.deepEqual(ev.final.map((f) => f.text), ['segment 1', 'segment 2', 'segment 3', 'segment 4', 'segment 5']);
+  const sizes = ev.final.map((f) => Number(f.text));
+  assert.deepEqual(sizes, [...sizes].sort((a, b) => a - b), `finals in segment order (${sizes})`);
+  assert.equal(new Set(sizes).size, 5);
   assert.deepEqual(ev.final.map((f) => f.seq), [1, 2, 3, 4, 5]);
   assert.ok(most > 1 && most <= 3, `at most 3 requests at once (${most})`);
   await t.stop('left');
