@@ -27,7 +27,7 @@ import { nodeDebugOn } from '../secrets.mjs';
 import { ELEVENLABS_DENIED, ELEVENLABS_FALLBACK, NODE_DEBUG_REFUSED, elevenLabsAllowed } from './elevenlabs.mjs';
 import { synthesizeWav, splitSpeech, takeSentences, probeSeconds, audioFormat } from './speech.mjs';
 import { SpeechSettings, SETTINGS, PER_CALL, REMOVED, removedSetting, DEFAULTS, MEETING_DEFAULTS } from './settings.mjs';
-import { CHANNEL_PREFIX } from '../events.mjs';
+import { ADDRESSED_TAGS, CHANNEL_PREFIX } from '../events.mjs';
 import { aliasKeys, isAddressed } from './addressed.mjs';
 import { RecordingLinks } from './recording-links.mjs';
 import { SpeakerTimeline, speakerFile } from './speaker-timeline.mjs';
@@ -1296,7 +1296,8 @@ export class Meetings {
         ...(seg.turn_id ? { turn_id: seg.turn_id, revision: seg.revision, supersedes: seg.supersedes, text_mode: seg.supersedes ? 'append' : 'full' } : {}),
         ...(seg.merged_seqs ? { merged_seqs: seg.merged_seqs } : {}), ...(seg.held_ms !== undefined ? { held_ms: seg.held_ms } : {}), ...(seg.echo ? { echo_suspected: true } : {}),
       },
-      tags: ['bosun:meeting-transcript', `bosun:meeting=${m.id}`, ...(seg.final ? [] : ['bosun:partial']), ...(seg.echo ? ['bosun:echo-suspected'] : [])],
+      tags: ['bosun:meeting-transcript', `bosun:meeting=${m.id}`, ...(seg.final ? [] : ['bosun:partial']), ...(seg.echo ? ['bosun:echo-suspected'] : []),
+        ...(seg.final && seg.addressed ? ADDRESSED_TAGS : [])],
     };
     return this.bus.channelIncoming(m.tenant, m.channelId, [msg]);
   }
@@ -1581,10 +1582,12 @@ export class Meetings {
       const named = !!msg.sender && !SELF_SENDERS.test(msg.sender) && msg.sender !== m.name && msg.sender !== m.info.selfName;
       const rest = named ? msg.text : this.withoutOwn(m, msg.text);
       if (!normalize(rest)) continue;
-      const entry = { seq: ++m.chatSeq, at: new Date(this.now()).toISOString(), sender: msg.sender || null, text: msg.text, ...(edited ? { edited: true } : {}) };
+      // Whether the message names the agent, as a transcript final does (judged on what is not Bosun's own words).
+      const addressed = isAddressed(rest, this.aliases(m, this.settings.effective(m.tenant).values));
+      const entry = { seq: ++m.chatSeq, at: new Date(this.now()).toISOString(), sender: msg.sender || null, text: msg.text, addressed, ...(edited ? { edited: true } : {}) };
       m.chat.push(entry);
       if (m.chat.length > MAX_CHAT) m.chat.shift();
-      this.emit(m, 'chat', { sender: entry.sender, text: entry.text, ...(edited ? { edited: true } : {}) });
+      this.emit(m, 'chat', { sender: entry.sender, text: entry.text, addressed, ...(edited ? { edited: true } : {}) });
       if (m.optOutMode === 'on' && !m.optedOut && matchOptOut(rest)) await this.optOut(m, entry);
       if (m.state === 'ended') return;
     }

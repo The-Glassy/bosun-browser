@@ -48,6 +48,8 @@ test('matcher: our announcements (default EN/DE, the live custom one, the confir
 });
 
 // The meeting manager's chat loop on its own: the panel hands back our announcement as the live page did.
+// No speech settings: no name_aliases, so only the join name marks a message addressed.
+const NO_SETTINGS = { effective: () => ({ values: {} }) };
 test('pollChat: our own announcement echoed back (no sender, UI text around it) is neither an event nor an objection', async () => {
   const sentTexts = [...announcement('Mykhailo'), CUSTOM];
   for (const echoed of sentTexts) {
@@ -56,7 +58,7 @@ test('pollChat: our own announcement echoed back (no sender, UI text around it) 
       { id: '3', sender: 'Alex Example', text: BUBBLE("please don't record") }];
     const m = { name: 'Notetaker', info: {}, chat: [], chatSeq: 0, chatTexts: new Map(), pendingOwn: [], echoes: new Map(sentTexts.map((t) => [t, { count: 1, until: 0, norm: normalize(t) }])), optOutMode: 'on', optedOut: null, state: 'recording',
       platform: { drainChat: async () => queue.splice(0) } };
-    const fake = Object.assign(Object.create(Meetings.prototype), {
+    const fake = Object.assign(Object.create(Meetings.prototype), { settings: NO_SETTINGS,
       now: Date.now, page: async (_m, fn) => fn(null), emit: (_m, kind, data) => events.push([kind, data]), optOut: async (_m, entry) => { optouts.push(entry); },
     });
     await fake.pollChat(m);
@@ -70,7 +72,7 @@ test('pollChat: our own announcement echoed back (no sender, UI text around it) 
     const events = [], optouts = [];
     const m = { name: 'Notetaker', info: {}, chat: [], chatSeq: 0, chatTexts: new Map(), pendingOwn: [], echoes: new Map(sent.map((t) => [t, { count: 1, until: Date.now() + 60_000, norm: normalize(t) }])), optOutMode: 'on', optedOut: null, state: 'recording',
       platform: { drainChat: async () => queue.splice(0) } };
-    const fake = Object.assign(Object.create(Meetings.prototype), { now: Date.now, page: async (_m, fn) => fn(null), emit: (_m, k, d) => events.push(d), optOut: async (_m, e) => { optouts.push(e); } });
+    const fake = Object.assign(Object.create(Meetings.prototype), { settings: NO_SETTINGS, now: Date.now, page: async (_m, fn) => fn(null), emit: (_m, k, d) => events.push(d), optOut: async (_m, e) => { optouts.push(e); } });
     await fake.pollChat(m);
     return { events, optouts };
   };
@@ -90,7 +92,7 @@ test('pollChat: our own announcement echoed back (no sender, UI text around it) 
     const events = [], optouts = [];
     const m = { name: 'Notetaker', info: {}, chat: [], chatSeq: 0, chatTexts: new Map(), pendingOwn: [], optOutMode: 'on', optedOut: null, state: 'recording',
       echoes: new Map(sent.map((t) => [t, { count: 1, until: now + 60_000, norm: normalize(t) }])), platform: { drainChat: async () => queue.splice(0) } };
-    const fake = Object.assign(Object.create(Meetings.prototype), { now: () => now, page: async (_m, fn) => fn(null), emit: (_m, k, d) => events.push(d), optOut: async (_m, e) => { optouts.push(e); } });
+    const fake = Object.assign(Object.create(Meetings.prototype), { settings: NO_SETTINGS, now: () => now, page: async (_m, fn) => fn(null), emit: (_m, k, d) => events.push(d), optOut: async (_m, e) => { optouts.push(e); } });
     await fake.pollChat(m);
     return { events, optouts, m, fake };
   };

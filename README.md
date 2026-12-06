@@ -1097,7 +1097,8 @@ meeting_stop_speaking({ "meeting_id": "…" })   meeting_mute({ "meeting_id": "�
    custom wording and explain how participants can object.
 5. While in the call:
    - Every chat message from someone else is pushed to the agent as `bosun:meeting-chat`, with `meeting_id`,
-     `sender` and `text`. `meeting_chat_read` returns them too.
+     `sender`, `text` and `addressed` (whether it names the agent, as on [finals](#group-calls)); an addressed one
+     is also tagged `bosun:addressed` and `chat:addressed`. `meeting_chat_read` returns them too.
    - Bosun leaves when the meeting ends, when it is removed, or when it has been alone long enough.
      `first_joiner_wait_sec` defaults to **120 s** alone if nobody else has joined.
      `alone_leave_sec` defaults to **30 s** once everyone else has left. Both timers take whole seconds from 5 to 3600.
@@ -1450,7 +1451,8 @@ once the announcement is out.
   - `metadata` `{meeting_id, platform, seq, start_s, end_s, final, lang, speaker, speakers}`. A human final
     carries `turn_seq`, `addressed` (whether the turn names the agent, see [Group calls](#group-calls)), and the
     [turn revision fields](#meeting-turn-revisions). Transcript tags are
-    `bosun:meeting-transcript` and `bosun:meeting=<id>`.
+    `bosun:meeting-transcript` and `bosun:meeting=<id>`, plus `bosun:addressed` and `chat:addressed` on a final
+    that names the agent.
   - With `agent_partials: true`, partial text comes too, tagged `bosun:partial`, at most every
     `agent_partials_interval_s` (1.5 s), so the agent can prepare.
 - **Speaking:** text the host publishes to the channel (`channels/publish`) is acknowledged at once
@@ -1657,7 +1659,9 @@ shows (Meet: the name on Bosun's own tile, read once Bosun is in with a signed-i
 setting `name_aliases` (up to 20). Case, accents, spelling ("Glassi") and Ukrainian or
 Russian forms ("Гласі", "Глассі", "Гласси" for "Glassy") don't matter. Add the nicknames people actually use:
 `speech_settings_set({ "name_aliases": ["Гласька", "Glassy AI"] })`. Bosun only marks finals and never answers by
-itself.
+itself. Chat messages carry the same `addressed` mark. An addressed final or chat message is also tagged
+`bosun:addressed` and `chat:addressed` (channel message and push event), so a host whose wake policy wakes on
+`chat:addressed` wakes the agent for it and can let the rest wait.
 - Speak when `addressed` is true and the turn asks something of the agent.
 - Stay silent otherwise, or put a clarification in the chat.
 - "The notetaker" matches the default name `Notetaker`. Add other words the group uses for the agent to

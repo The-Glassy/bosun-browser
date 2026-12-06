@@ -16,6 +16,17 @@
   retried; 400, 401, 402, 403 and 404 stop the transcript with the reason. Sandboxed tenants reach OpenRouter
   through the worker's provider relay, like ElevenLabs.
 
+### Meetings
+
+- **`chat:addressed`.** A final that names the agent (the join name, the account name the call shows,
+  `name_aliases`) is now also tagged `bosun:addressed` and `chat:addressed`, on the meeting channel and on its
+  `bosun:meeting-transcript` event, so a host's wake policy can wake the agent for it. Meeting chat messages carry
+  the same `addressed: true | false` (the `bosun:meeting-chat` event and `meeting_chat_read`), and an addressed one
+  gets the same two tags. The tags are declared in the `bosun.meeting` tag ontology. Partials and Bosun's own
+  voice are never tagged.
+- `test/meeting-addressed.test.mjs`: the tags on addressed channel finals and transcript events, and chat messages
+  naming the agent by join name and alias in any case, with accents and in a Ukrainian form.
+
 ## 0.29.0 (2026-12-01)
 
 ### New (opt-in): secret stores

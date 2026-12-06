@@ -16,6 +16,16 @@ Decisions made without asking (Misha: "use your judgment and decide yourself"), 
 - Treat 404 as fatal: with zero retention asked for, OpenRouter answers 404 when no endpoint qualifies, and
   retrying would not change that.
 
+## Unreleased: `chat:addressed`
+
+- Tag rather than wake: Bosun still only marks. `addressed: true` adds `bosun:addressed` and the generic
+  `chat:addressed`, which a host's wake policy can match without knowing Bosun's metadata. Not addressed adds no
+  tag, so existing policies see nothing new.
+- Chat messages get the mark too, with the same matcher and names as finals. It is judged on the text without
+  Bosun's own words, so its announcement (which contains the join name) showing up in a message without a sender
+  does not count.
+- Only finals of the transcript, as before: partials change while they come in.
+
 ## 0.28.2 (2026-11-27) — access to the installation ElevenLabs key
 
 - Use an explicit operator-owned environment map for tenant overrides. Each entry takes precedence over the

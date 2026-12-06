@@ -9,7 +9,7 @@ import { startFakeMeet, fakeAudio } from './fakemeet.mjs';
 import { startFakeElevenLabs, tonePcm, toneWav } from './fakeelevenlabs.mjs';
 import { meet } from '../src/meetings/platforms/meet.mjs';
 import { Meetings } from '../src/meetings/index.mjs';
-import { MEETING_SET } from '../src/events.mjs';
+import { MEETING_SET, MEETING_TAGS, ADDRESSED_TAGS, meetingEvent } from '../src/events.mjs';
 
 let fake, el;
 before(async () => { [fake, el] = await Promise.all([startFakeMeet(), startFakeElevenLabs()]); });
@@ -25,7 +25,7 @@ async function withService(fn) {
   const svc = await startBosun({ KEEPALIVE: '0', ELEVENLABS_API_KEY: el.key, ELEVENLABS_BASE_URL: el.base, TTS_URL: el.base }, {
     meetings: { audio, platformFor: (u) => (u.startsWith(fake.base) ? meet : null), pollMs: 200 },
   });
-  const ev = { transcript: [], speech: [], ended: [] };
+  const ev = { transcript: [], speech: [], ended: [], chat: [] };
   for (const k of Object.keys(ev)) svc.events.on(`meeting-${k}`, (e) => ev[k].push(e));
   try { return await fn(svc, ev, audio); } finally { await svc.stop(); }
 }
@@ -33,7 +33,8 @@ async function withService(fn) {
 async function host(svc) {
   const c = await connect(svc, undefined, { capabilities: MCPL });
   Object.assign(c, { registered: [], incoming: [] });
-  c.setRequestHandler(z.object({ method: z.literal('push/event'), params: z.any() }), async () => ({ accepted: true }));
+  c.pushes = [];
+  c.setRequestHandler(z.object({ method: z.literal('push/event'), params: z.any() }), async (r) => { c.pushes.push(r.params); return { accepted: true }; });
   c.setRequestHandler(z.object({ method: z.literal('channels/register'), params: z.any() }), async (r) => {
     c.registered.push(...r.params.channels);
     return { registered: r.params.channels.map((d) => d.id), results: r.params.channels.map((d) => ({ id: d.id, accepted: true })) };
@@ -96,8 +97,46 @@ test('addressed on the channel: every final carries addressed true|false (join n
     assert.ok(c.incoming.filter((m) => !m.metadata.final).every((m) => !('addressed' in m.metadata)));
     await until(() => ev.transcript.filter((e) => e.final).length === 4, 5000);
     assert.deepEqual(ev.transcript.filter((e) => e.final).map((e) => e.addressed), [true, false, true, true]);
+    // An addressed final is tagged for the host's wake policy (bosun:addressed, chat:addressed), on the channel and on
+    // the event; the others and partials are not.
+    const woken = (tags) => ADDRESSED_TAGS.every((t) => tags.includes(t));
+    assert.deepEqual(c.finals().map((f) => woken(f.tags)), [true, false, true, true]);
+    assert.ok(c.incoming.filter((m) => !m.metadata.final).every((m) => !m.tags.some((t) => ADDRESSED_TAGS.includes(t))));
+    const pushed = c.pushes.filter((p) => p.tags[0] === MEETING_TAGS.transcript && p.origin.final);
+    assert.deepEqual(pushed.map((p) => woken(p.tags)), [true, false, true, true]);
     // Nothing is said or posted for being addressed: that is the agent's call.
     assert.equal(audio.players.length, 0);
+    await c.call('meeting_leave', { meeting_id: id });
+    await c.close();
+  });
+});
+
+test('chat:addressed: a meeting event that names the agent carries bosun:addressed and chat:addressed; one that does not, neither', () => {
+  const tags = (kind, data) => meetingEvent(kind, { meeting_id: 'm1', platform: 'meet', ...data }).tags;
+  assert.deepEqual(tags('chat', { sender: 'Alex', text: 'Glassy?', addressed: true }), [MEETING_TAGS.chat, 'bosun:meeting=m1', 'bosun:platform=meet', 'bosun:addressed', 'chat:addressed']);
+  assert.deepEqual(tags('chat', { sender: 'Alex', text: 'Hello', addressed: false }), [MEETING_TAGS.chat, 'bosun:meeting=m1', 'bosun:platform=meet']);
+  assert.deepEqual(tags('transcript', { seq: 1, text: 'Glassy?', final: true, addressed: true }).slice(-2), ADDRESSED_TAGS);
+  assert.deepEqual(tags('transcript', { seq: 1, text: 'Glassy', final: false }), [MEETING_TAGS.transcript, 'bosun:meeting=m1', 'bosun:platform=meet']);
+  assert.deepEqual(tags('ended', { reason: 'left', duration_s: 1 }), [MEETING_TAGS.ended, 'bosun:meeting=m1', 'bosun:platform=meet']);
+});
+
+test('chat:addressed: a chat message naming the agent (join name, name_aliases; any case, accents, Ukrainian form) is marked and tagged; others are not', async () => {
+  await withService(async (svc, ev) => {
+    const c = await host(svc);
+    assert.equal((await c.call('speech_settings_set', { name_aliases: ['Notetaker Bot'] })).isError, false);
+    const { code, url } = fake.newRoom();
+    fake.open(code);
+    const id = (await c.call('meeting_join', { url, name: 'Glassy', announce_text: 'Glassy records audio for notes.' })).json().meeting_id;
+    await until(async () => (await status(c, id)).state === 'recording', 15_000);
+    const sent = [['Alex Example', 'GLÁSSY, can you share the notes?', true], ['Sam Sample', 'We need more glasses.', false], ['Alex Example', 'Гласі, що скажеш?', true],
+      ['Sam Sample', 'ask the notetaker bot', true], ['Alex Example', 'Agenda: budget, hiring', false]];
+    for (const [who, text] of sent) fake.say(code, who, text);
+    await until(() => ev.chat.length === sent.length, 5000);
+    assert.deepEqual(ev.chat.map((e) => [e.sender, e.text, e.addressed]), sent);
+    await until(() => c.pushes.filter((p) => p.tags[0] === MEETING_TAGS.chat).length === sent.length, 5000);
+    assert.deepEqual(c.pushes.filter((p) => p.tags[0] === MEETING_TAGS.chat).map((p) => [p.origin.text, ADDRESSED_TAGS.every((t) => p.tags.includes(t))]),
+      sent.map(([, text, a]) => [text, a]));
+    assert.deepEqual((await c.call('meeting_chat_read', { meeting_id: id })).json().messages.map((m) => m.addressed), sent.map(([, , a]) => a));
     await c.call('meeting_leave', { meeting_id: id });
     await c.close();
   });
