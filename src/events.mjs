@@ -25,8 +25,11 @@ export const MEETING_SET = 'bosun.meeting';
 export const MEETING_TAGS = {
   chat: 'bosun:meeting-chat', optout: 'bosun:meeting-optout', ended: 'bosun:meeting-ended', announce: 'bosun:meeting-announce',
   transcript: 'bosun:meeting-transcript', 'transcript-stopped': 'bosun:meeting-transcript-stopped', speech: 'bosun:meeting-speech',
-  'mic-open': 'bosun:meeting-mic-open', 'turn-extended': 'bosun:meeting-turn-extended',
+  'mic-open': 'bosun:meeting-mic-open', 'turn-extended': 'bosun:meeting-turn-extended', 'turn-restored': 'bosun:meeting-turn-restored',
 };
+// On a final or a chat message that names the agent (addressed: true), next to the kind's own tag, so a host's wake
+// policy can wake the agent for it: Bosun's own, and the generic one hosts use for a message to the agent.
+export const ADDRESSED_TAGS = ['bosun:addressed', 'chat:addressed'];
 export const CHANNEL_PREFIX = 'bosun:meeting:';
 export const DOWNLOAD_SET = 'bosun.download';
 export const DOWNLOAD = 'bosun:download';
@@ -56,7 +59,7 @@ export const MANIFEST = {
       uses: ['pushEvents'],
       tagOntology: {
         tags: {
-          [MEETING_TAGS.chat]: { desc: 'a chat message in the meeting (origin: meeting_id, sender, text)' },
+          [MEETING_TAGS.chat]: { desc: 'a chat message in the meeting (origin: meeting_id, sender, text, addressed)' },
           [MEETING_TAGS.optout]: { desc: 'someone asked not to be recorded; the recording was stopped and deleted' },
           [MEETING_TAGS.ended]: { desc: 'Bosun left the meeting; origin carries duration and the recording (if any)' },
           [MEETING_TAGS.announce]: { desc: 'the recording announcement reached only the host, or could not be posted (origin: mode, sent_to host|failed, reason, error); Bosun records anyway' },
@@ -64,7 +67,10 @@ export const MANIFEST = {
           [MEETING_TAGS['transcript-stopped']]: { desc: 'the live transcript stopped while the meeting goes on (origin: reason daily-cap|error|opted-out|stopped|recording-failed|audio-ended, error)' },
           [MEETING_TAGS.speech]: { desc: 'an utterance of meeting_speak (or of text published to the meeting channel) ended (origin: utterance_id, state done|interrupted|failed, played_s, mic_open when not muted again)' },
           [MEETING_TAGS['mic-open']]: { desc: 'WARNING: Bosun could not mute its microphone again after speaking; it may still be on (origin: mute_error, gave_up when the retries are over). meeting_mute {on: true} takes it over' },
-          [MEETING_TAGS['turn-extended']]: { desc: 'the speaker went on after their turn reached the agent and before the agent answered it: the turn is reopened and comes again, merged, when they are done (origin: turn_seq, turn_text, text_so_far, speaker); publishes for the old turn are dropped unless superseded_publish is "speak"' },
+          [MEETING_TAGS['turn-extended']]: { desc: 'the speaker continued before the agent answered. Wait for the next turn revision (origin: turn_id, revision, turn_seq, reopen_attempt, speaker); publishes for the old revision are dropped unless superseded_publish is "speak"' },
+          [MEETING_TAGS['turn-restored']]: { desc: 'a reopened turn gained no finalized speech. The existing revision can be answered again (origin: turn_id, revision, turn_seq, reopen_attempt, speaker)' },
+          [ADDRESSED_TAGS[0]]: { desc: 'with bosun:meeting-transcript (finals) or bosun:meeting-chat: the text names the agent (join name, account name the call shows, name_aliases); origin.addressed is true' },
+          [ADDRESSED_TAGS[1]]: { desc: 'the same as bosun:addressed, under the generic tag hosts wake an agent for' },
         },
         keyed: { 'bosun:meeting': { open: true }, 'bosun:platform': { values: ['meet', 'zoom'] } },
       },
@@ -115,17 +121,18 @@ export function meetingEvent(kind, { meeting_id, platform, ...data }) {
     : kind === 'transcript' ? `Meeting ${meeting_id} ${data.final ? 'said' : 'is saying'} (#${data.seq}, ${data.start_s}-${data.end_s} s${data.speaker ? `, ${data.speaker}` : ''}): ${data.text}`
     : kind === 'transcript-stopped' ? `Meeting ${meeting_id}: the live transcript stopped (${data.reason}${data.error ? `: ${data.error}` : ''}); the meeting goes on.`
     : kind === 'speech' ? `${data.mute_error ? `WARNING: Bosun's microphone may still be ON in meeting ${meeting_id}. ` : ''}Meeting ${meeting_id}: utterance ${data.utterance_id} ${data.state} after ${data.played_s} s${data.error ? ` (${data.error})` : ''}.${data.mute_error ? ` Not muted again: ${data.mute_error}.` : ''}`
-    : kind === 'turn-extended' ? `Meeting ${meeting_id}: ${data.speaker || 'the speaker'} went on after turn #${data.turn_seq} ("${data.text_so_far}"); it comes again, merged, when they are done.`
+    : kind === 'turn-extended' ? `Meeting ${meeting_id}: the speaker continued. Wait for the next turn revision.`
+    : kind === 'turn-restored' ? `Meeting ${meeting_id}: no new speech was committed. The previous revision can be answered.`
     : kind === 'mic-open' ? `WARNING: Bosun's microphone may still be ON in meeting ${meeting_id}: ${data.mute_error}.${data.gave_up ? ' Bosun stopped retrying.' : ' Bosun keeps trying to mute it.'} meeting_mute {on: true} or meeting_leave if it must be off.`
     : kind === 'optout' ? `Meeting ${meeting_id}: ${data.sender || 'someone'} asked not to be recorded ("${data.text}"). The recording was stopped and deleted${data.left ? ' and Bosun left the meeting' : ''}.`
-    : kind === 'announce' ? `Meeting ${meeting_id}: the recording announcement ${data.sent_to === 'host' ? 'went to the host only' : 'could not be posted in the chat'} (${data.reason}: ${data.error}). Bosun records anyway; a request not to be recorded in the chat still stops it.`
+    : kind === 'announce' ? `Meeting ${meeting_id}: the recording announcement ${data.sent_to === 'host' ? 'went to the host only' : 'could not be posted in the chat'} (${data.reason}: ${data.error}). Bosun records anyway. Check meeting_status.optout for how chat objections are handled.`
     : `Meeting ${meeting_id} ended for Bosun (${data.reason}) after ${data.duration_s} s.${data.recording ? ` Recording: ${data.recording.bytes} bytes, ${data.recording.path} (in the browser container); call recording_get { meeting_id: "${meeting_id}" } to fetch it and its speaker timeline (${data.speaker_timeline?.intervals ?? 0} intervals).` : ' No recording.'}`;
   const content = [{ type: 'text', text }];
   return {
     featureSet: MEETING_SET,
     eventId: `bosun:${crypto.randomUUID()}`,
     timestamp: new Date().toISOString(),
-    tags: [MEETING_TAGS[kind], `bosun:meeting=${meeting_id}`, `bosun:platform=${platform}`],
+    tags: [MEETING_TAGS[kind], `bosun:meeting=${meeting_id}`, `bosun:platform=${platform}`, ...(data.addressed === true ? ADDRESSED_TAGS : [])],
     origin: { server: 'bosun', source: 'meeting', meeting_id, platform, ...data },
     payload: { content },
   };
@@ -280,7 +287,11 @@ const overlaps = (a, b) => { const x = a.split('.'), y = b.split('.'); return x.
 // MCPL on one MCP connection: the manifest is advertised statically (plain MCP clients ignore experimental); the
 // grant comes from featureSets/update. Attaches the connection to the bus once push is allowed for some feature set;
 // each event is only offered for its own feature set.
-export function mcplConnection(server, { bus, tenant }) {
+// scrub: applied to every string of an event before it leaves (values a secret store filled, tools.mjs).
+const scrubDeep = (v, scrub) => (typeof v === 'string' ? scrub(v) : Array.isArray(v) ? v.map((x) => scrubDeep(x, scrub))
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubDeep(x, scrub)])) : v);
+
+export function mcplConnection(server, { bus, tenant, scrub = null }) {
   let grant = null; // {caps: string[], enabled: Set<string>} after a featureSets/update Request
   let detach = null;
   const wantsMcpl = () => !!server.getClientCapabilities()?.experimental?.mcpl;
@@ -313,7 +324,7 @@ export function mcplConnection(server, { bus, tenant }) {
   // was not enabled yet) are offered again.
   const chans = channelSide(server, { bus, tenant, can: (cap) => !!grant && wantsMcpl() && capGranted(grant.caps, cap) });
   const update = (regrant = false) => {
-    if (pushAllowed() && (!detach || regrant)) { detach?.(); detach = bus.attach(tenant, (p) => sink(p)); }
+    if (pushAllowed() && (!detach || regrant)) { detach?.(); detach = bus.attach(tenant, (p) => sink(scrub ? scrubDeep(p, scrub) : p)); }
     else if (!pushAllowed() && detach) { detach(); detach = null; }
     chans.sync(regrant);
   };

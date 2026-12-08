@@ -72,14 +72,18 @@ for (const removeFrame of [false, true]) test(`macro assert omits matched text w
   await page.setContent(`<iframe srcdoc='<input type="password" value="old-frame-secret">'></iframe><p id="mirror">old-frame-secret</p>`);
   const frames = page.frames(); assert.equal(frames.length, 2);
   const originals = frames.map((f) => f.evaluate.bind(f)); let scans = 0;
+  // The page changes right after the assert's own scan of the sensitive values. Since 0.30 a page call first notes
+  // those values for a dialog it may open (tabs.mjs refresh): that is the first scan of every frame, the assert's
+  // is the second.
+  const own = 2 * frames.length;
   frames.forEach((frame, i) => {
     frame.evaluate = async (fn, arg) => {
       const result = await originals[i](fn, arg);
-      if (arg?.op === 'values' && ++scans === frames.length) await originals[0](() => {
+      if (arg?.op === 'values' && ++scans === own) await originals[0](() => {
         document.querySelector('iframe').contentDocument.querySelector('input').value = 'rotated-frame-secret';
         document.querySelector('#mirror').textContent = 'rotated-frame-secret';
       });
-      if (arg?.op === 'values' && scans === frames.length && removeFrame) await originals[0](() => document.querySelector('iframe')?.remove());
+      if (arg?.op === 'values' && scans === own && removeFrame) await originals[0](() => document.querySelector('iframe')?.remove());
       return result;
     };
   });
@@ -88,7 +92,7 @@ for (const removeFrame of [false, true]) test(`macro assert omits matched text w
     { tool: 'assert', selector: '#mirror' }, ...(!removeFrame ? [{ tool: 'assert', selector: '#missing', timeoutMs: 100 }] : []),
   ] })).isError, false);
   const response = await c.call('macro_run', { name: 'frame-rotation', session: s });
-  assert.ok(scans >= frames.length);
+  assert.ok(scans >= own);
   assert.equal(response.json().steps[0].status, 'ok');
   assert.equal(response.json().steps[0].text, undefined);
   assert.ok(!response.text.includes('rotated-frame-secret')); assert.ok(!response.text.includes('old-frame-secret'));

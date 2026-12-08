@@ -8,9 +8,10 @@
 //               response_format: wav}; voices supertonic-F1..F5, supertonic-M1..M5.
 //   elevenlabs  POST https://api.elevenlabs.io/v1/text-to-speech/<voice_id>?output_format=wav_24000&enable_logging=false
 //               {text, model_id (default eleven_v4_turbo), language_code}; voice = an ElevenLabs voice id.
+import { providerFetch } from '../tenant-network.mjs';
 import fs from 'fs';
 import { execFile } from 'child_process';
-import { nodeDebugOn, NODE_DEBUG_REFUSED } from './transcript.mjs';
+import { elevenLabsAllowed, elevenLabsHeaders } from './elevenlabs.mjs';
 
 export const BACKENDS = ['supertonic', 'elevenlabs'];
 export const SUPERTONIC_VOICES = [...'FM'].flatMap((g) => [1, 2, 3, 4, 5].map((i) => `supertonic-${g}${i}`));
@@ -57,7 +58,7 @@ export function takeSentences(buf) {
 }
 
 // A response body, read up to max bytes: more is cut off (cut: true) and the rest of the body is not read.
-async function readUpTo(r, max) {
+export async function readUpTo(r, max) {
   const parts = [];
   let n = 0;
   const reader = r.body?.getReader();
@@ -75,11 +76,11 @@ async function readUpTo(r, max) {
   }
 }
 
-async function fetchAudio(url, init, what) {
+async function fetchAudio(url, init, what, socketPath) {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(), TTS_TIMEOUT_MS);
   try {
-    const r = await fetch(url, { ...init, signal: ac.signal, redirect: 'error' });
+    const r = await providerFetch(url, { ...init, signal: ac.signal }, socketPath);
     if (!r.ok) {
       const { buf } = await readUpTo(r, 2000).catch(() => ({ buf: Buffer.alloc(0) }));
       const body = buf.toString('utf8').replace(/\s+/g, ' ').slice(0, 300);
@@ -98,19 +99,21 @@ async function fetchAudio(url, init, what) {
 }
 
 // One piece of text -> WAV audio. Returns {pcm: {rate, channels}, data (s16le samples), seconds, voice}.
-export async function synthesizeWav(cfg, { text, backend = 'supertonic', voice, lang, model }) {
+export async function synthesizeWav(cfg, { tenant, text, backend = 'supertonic', voice, lang, model }) {
   let buf;
   if (backend === 'supertonic') {
-    if (!cfg.ttsUrl) throw new Error('no TTS service configured (TTS_URL): pass audio_file_id, or backend "elevenlabs"');
+    if (!cfg.ttsUrl) {
+      const alternative = elevenLabsAllowed(cfg, tenant) ? ', or backend "elevenlabs"' : '';
+      throw new Error(`no TTS service configured (TTS_URL): pass audio_file_id${alternative}`);
+    }
     voice ??= cfg.ttsVoice || undefined;
     if (voice && !SUPERTONIC_VOICES.includes(voice)) throw new Error(`voice must be one of ${SUPERTONIC_VOICES.join(', ')} for supertonic`);
     buf = await fetchAudio(`${cfg.ttsUrl}/v1/audio/speech`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ input: text, ...(voice ? { voice } : {}), ...(lang ? { lang } : {}), response_format: 'wav' }),
-    }, 'supertonic');
+    }, 'supertonic', cfg.providerSockets?.tts);
   } else if (backend === 'elevenlabs') {
-    if (!cfg.elevenlabs?.apiKey) throw new Error('no ElevenLabs key configured (ELEVENLABS_API_KEY)');
-    if (nodeDebugOn()) throw new Error(NODE_DEBUG_REFUSED);
+    const headers = elevenLabsHeaders(cfg, tenant);
     voice ??= cfg.elevenlabs.voice || EL_DEFAULT_VOICE;
     if (!/^[A-Za-z0-9]{10,40}$/.test(voice)) throw new Error('voice must be an ElevenLabs voice id for backend elevenlabs');
     if (model && !/^[a-z0-9_]{3,60}$/.test(model)) throw new Error('model must be an ElevenLabs model id such as eleven_v4_turbo');
@@ -118,9 +121,9 @@ export async function synthesizeWav(cfg, { text, backend = 'supertonic', voice, 
     u.searchParams.set('output_format', 'wav_24000');
     u.searchParams.set('enable_logging', 'false');
     buf = await fetchAudio(u.href, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'xi-api-key': cfg.elevenlabs.apiKey },
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify({ text, model_id: model || EL_DEFAULT_TTS_MODEL, ...(lang ? { language_code: lang } : {}) }),
-    }, 'ElevenLabs text-to-speech');
+    }, 'ElevenLabs text-to-speech', cfg.providerSockets?.elevenlabs);
   } else throw new Error(`backend must be one of ${BACKENDS.join(', ')}`);
   const w = parseWav(buf);
   if (!w || w.bits !== 16 || w.format !== 1) throw new Error(`${backend} did not send 16-bit PCM WAV audio`);

@@ -216,14 +216,21 @@ the meeting; up to 5000). Reconnects: up to 20 s of audio is buffered; the first
 characters as `previous_text`; fatal errors (auth, quota, terms, invalid request) stop it; others retry with backoff,
 8 failures in a row at most (a session that closes within 10 s counts as one).
 
-**Consent.** The transcript is part of the recording: it starts in the same place (after the announcement, which
-then says "recorded and transcribed live"), and everything that stops or deletes the recording stops it (opt-out:
-both at once, `Promise.all`), and deleting forgets its text. Zero retention is requested on every connection;
-ElevenLabs grants it only to enterprise and trial plans and otherwise says so in a `warning`, which is reported
+**Consent.** Live transcription starts with the recording after the configured announcement step. The built-in
+notice describes live transcription when enabled. With opt-out detection on, a chat objection stops both
+concurrently (`Promise.all`). Chat events are delivered in both modes. Deleting the recording also clears
+the transcript text. Bosun requests zero retention on every connection. ElevenLabs grants it only to enterprise
+and trial plans and otherwise reports a `warning`, which appears in status
 (`zero_retention: false`).
 
 **Cost cap.** Minutes are counted per tenant and local day in `BROWSER_DATA/live-transcript-usage.json`
 (`LIVE_TRANSCRIPT_DAILY_MIN`, 180). The money cap is ElevenLabs' own (dashboard).
+
+**OpenRouter backend.** With `OPENROUTER_API_KEY` (and no ElevenLabs key, or `LIVE_TRANSCRIPT_BACKEND=openrouter`)
+`src/meetings/transcript-openrouter.mjs` replaces the realtime socket with the same interface: a level detector in
+Bosun cuts the PCM into segments at pauses (at most 15 s), each is POSTed as a WAV file, and the answers become finals
+in segment order (up to 3 requests at once, no partials). Zero retention is asked for as an OpenRouter routing
+preference (`provider.zdr`); minutes count only the segments sent. The money cap is OpenRouter's key limit.
 
 **Speaking.** `meeting_speak` splits text into pieces (sentences; a long first sentence at its first comma; later
 ones grouped up to 160 characters), synthesizes the first, and starts one ffmpeg player on stdin while unmuting in
@@ -241,6 +248,15 @@ playback and moved on by each pause).
 Precedence: call > tenant > env > built-in (`supertonic`, `eleven_v4_turbo`, Sarah, the service's voice, 0.5 s).
 `elevenlabs` without a key falls back to `supertonic` and says so (start-up warning for the env value, `warning` in
 `speech_settings_get`) rather than refusing every utterance. Read-only tokens may read the settings, not change them.
+
+**ElevenLabs access (0.28.2).** The operator sets `ELEVENLABS_TENANTS` to a comma-separated list of token
+tenant IDs. An omitted variable allows all tenants and an empty value denies access by default.
+An explicit `ELEVENLABS_TENANT_OVERRIDES` entry (`tenant=0` or `tenant=1`) supersedes the fallback for that tenant.
+Bosun reads both at startup. Speech settings are tenant-writable and do not affect this policy.
+Denied tenants record without live transcription and use Supertonic for speech that would otherwise use ElevenLabs,
+including channel chunks and acknowledgement clips. The ElevenLabs client checks the authenticated tenant when
+attaching credentials to each HTTP request and WebSocket handshake, including reconnects. The gateway supplies
+isolated workers with the ElevenLabs key and relay only where the tenant has access.
 
 **VAD pause (0.16.0).** The Scribe segment ends after `vad_silence_s` of silence (was a fixed 1 s; ElevenLabs' own
 default is 1.5 s). Measured on real Scribe with TTS speech (River, `eleven_v4_turbo`) in English and Ukrainian, pauses
@@ -436,17 +452,20 @@ in a sentence is a final; the agent answers it; the rest arrives while she speak
   - that turn is not answered (`answeredSeq`: set by a publish that is said, and by `meeting_speak`);
   - nothing but an acknowledgement is playing;
   - it was delivered within `turn_extend_s`;
-  - it was not reopened before;
+  - the logical turn has reopen attempts left (`turn_max_reopens`, 3 by default);
   - nothing is held now;
   - the speaker is the same, or unknown;
   - its text was not forgotten since (`gen`).
 - **What happens:**
-  - The last turn's finals (`seg.parts` of a merged turn) seed a new hold (`extends`), which waits as for a partial
+  - The new hold retains a reference to the previous revision and collects new finals. It waits as for a partial
     during a hold.
-  - The agent gets a `turn-extended` message (channel) or live event.
+  - The agent gets a compact `turn-extended` signal (channel or live event).
   - A pending acknowledgement is cancelled and its cooldown released.
-- **Delivery:** `flushHold` delivers the reopened turn as a merged final with `extends_turn`. If nothing new was
-  committed, it delivers the same turn again and takes it off the reopened list, so it can be answered.
+- **Delivery:** `flushHold` assembles the merged final for acknowledgements and live transcript events. On the
+  channel only the first revision carries the full text. Later revisions carry the append text plus
+  `turn_id`, `revision`, `supersedes`, `extends_turn` and `merged_seqs`. If nothing new was committed,
+  `turn-restored` clears the publish block for the existing revision. See the
+  [meeting turn revision contract](../README.md#meeting-turn-revisions) for host and archive handling.
 - **Publishes:** a publish belongs to `turn_seq` (named, or the last delivered turn when it came). If that turn was
   reopened, `superseded_publish: "drop"` answers `{delivered: false, dropped: true, reason}` without speaking.
   - `delivered: false` with no `messageId`: agent-framework 0.24's `publishReceiptOutcome` then reports the publish as
@@ -455,7 +474,7 @@ in a sentence is a final; the agent answers it; the rest arrives while she speak
   `messageId` of a receipt. `superseded_by_new_speech`, `turn_seq` and `dropped` don't reach the agent through it:
   - A dropped publish shows up as "reported delivered:false".
   - The messages Glassy actually sees are the channel messages: `bosun:meeting-turn-extended`,
-    `bosun:meeting-interrupted`, and the merged final with `extends_turn`.
+    `bosun:meeting-interrupted`, and the final with `extends_turn`.
   - Surfacing the receipt's fields to the agent would be a host change.
 
 **Codex round 3 fixes.**

@@ -1,11 +1,11 @@
-// Meetings (PoC): Bosun joins a video meeting as a notetaker (a guest, or with a signed-in profile), says so in the chat, records the
+// Meetings (PoC): Bosun joins a video meeting as a notetaker (a guest, or with a signed-in profile), can announce it in chat, records the
 // meeting's audio to a file and leaves again. With live_transcript the audio is also transcribed as it is spoken
 // (transcript.mjs, ElevenLabs realtime), under the same consent as the recording: it starts and stops with it. The agent
 // can speak into the call (speech.mjs: text to speech, or an uploaded file, played into the browser's microphone),
 // unmute and mute, and raise a hand; when to do any of that is the agent's call, never Bosun's. Consent: the chat is told before recording starts (announce: everyone, else the host where the host allows
-// chat with the host only; or, when the caller says so, the host only or nobody), every chat message reaches the agent
-// as an event, and a clear request not to be recorded (any of five languages, see optout.mjs) stops the recording and
-// deletes the file at once, whatever the announcement mode.
+// chat with the host only; or the host only or nobody, as configured for the installation, tenant or call), every chat message reaches the agent
+// as an event. With opt-out detection on, a clear request not to be recorded (any of five languages, see optout.mjs)
+// stops the recording and deletes it at once, whatever the announcement mode.
 //
 // A meeting runs in a session of its own (owner meeting:<id>, so it outlives the agent's connection), in a browser
 // process of its own whose audio goes to a private PulseAudio server (audio.mjs). Platforms (platforms/*.mjs) hold
@@ -21,25 +21,26 @@ import { cleanChatText, cleanSender } from './platforms/common.mjs';
 import { meet } from './platforms/meet.mjs';
 import { zoom } from './platforms/zoom.mjs';
 import { pulseAudio } from './audio.mjs';
-import { LiveTranscript, TranscriptUsage, nodeDebugOn, NODE_DEBUG_REFUSED } from './transcript.mjs';
+import { LiveTranscript, TranscriptUsage } from './transcript.mjs';
+import { OpenRouterTranscript, NODE_DEBUG_REFUSED as OPENROUTER_NODE_DEBUG_REFUSED } from './transcript-openrouter.mjs';
+import { nodeDebugOn } from '../secrets.mjs';
+import { ELEVENLABS_DENIED, ELEVENLABS_FALLBACK, NODE_DEBUG_REFUSED, elevenLabsAllowed } from './elevenlabs.mjs';
 import { synthesizeWav, splitSpeech, takeSentences, probeSeconds, audioFormat } from './speech.mjs';
-import { SpeechSettings, SETTINGS, PER_CALL, REMOVED, removedSetting } from './settings.mjs';
-import { CHANNEL_PREFIX } from '../events.mjs';
+import { SpeechSettings, SETTINGS, PER_CALL, REMOVED, removedSetting, DEFAULTS, MEETING_DEFAULTS } from './settings.mjs';
+import { ADDRESSED_TAGS, CHANNEL_PREFIX } from '../events.mjs';
 import { aliasKeys, isAddressed } from './addressed.mjs';
 import { RecordingLinks } from './recording-links.mjs';
 import { SpeakerTimeline, speakerFile } from './speaker-timeline.mjs';
 import { validateVideo, videoCapacity, validVideo } from './video.mjs';
 
+const LIVE_TRANSCRIPT_DENIED = `live_transcript is refused: ${ELEVENLABS_DENIED}; join without it`;
 const recordingBase = (file) => file.replace(/\.(?:ogg|webm)$/, '');
 export const recordingMime = (file) => file.endsWith('.webm') ? 'video/webm' : 'audio/ogg';
 
 export const ID_RE = /^m[0-9a-f]{12}$/;
 const ORPHAN_QUIET_MS = 60_000; // a file of an earlier run changed this recently may still be growing
-export const ANNOUNCE_MODES = ['chat', 'host', 'none'];
 export const PLATFORMS = [meet, zoom];
 const POLL_MS = 1000;
-const ALONE_MS = 120_000; // alone in the call this long while nobody else has been there yet: leave
-const ALONE_LEAVE_MS = 30_000; // alone this long after everyone else left: leave (meeting_join alone_leave_sec)
 const ECHO_MS = 60_000; // after posting, senderless copies of the post are ours however often the panel renders them
 const ECHO_LONG = 40; // a senderless exact copy of a post at least this long (normalized) is ours at any time
 const JOIN_REPLY_MS = 60_000; // meeting_join answers once the join request is out (or after this)
@@ -80,6 +81,8 @@ const LABEL_FRESH_MS = 120_000; // speaker labels count as working this long aft
 // Words that never count towards barge_in_min_words (someone agreeing while Bosun speaks is no interruption).
 const BACKCHANNEL = new Set(['mhm', 'mhmm', 'mm', 'hm', 'hmm', 'uh', 'huh', 'um', 'yeah', 'yes', 'yep', 'ok', 'okay', 'right', 'sure', 'ага', 'угу', 'так', 'да', 'ну', 'ja', 'jo', 'genau', 'áno', 'hej']);
 const words = (text) => normalize(text || '').split(' ').filter(Boolean);
+const differentSpeaker = (a, b) => a && b && a !== b;
+const turnMessageId = (m, seq) => `${m.id}:${seq}`;
 const SPEC_MATCH_MS = 10_000; // a publish this long after its speculative stream's last chunk or complete is matched by its text
 const SPEC_STREAMS = 8; // speculative streams kept per meeting
 const SPEC_EARLY_MAX = 200; // chunks that came ahead of a missing one, kept per stream
@@ -112,24 +115,21 @@ export function transition(m, to) {
 }
 
 const botName = (name) => String(name).replace(/\s*\(.*\)\s*$/, '').trim() || 'Bosun';
-// The default announcement, English then German. owner: whose notetaker it is (MEETING_OWNER), or nobody named. live: the
-// audio is also transcribed live.
-export function announcement(name, owner, { live = false, video = false } = {}) {
-  if (video) return announcement(name, owner, { live }).map((text) => text
-    .replace("I'm recording audio for notes.", "I'm recording audio and video of this meeting page for notes.")
-    .replace("This call is recorded and transcribed live for notes.", "Audio and video of this meeting page are recorded and transcribed live for notes.")
-    .replace("Ich nehme den Ton für Notizen auf.", "Ich nehme Ton und Video dieser Meeting-Seite für Notizen auf.")
-    .replace("Dieser Anruf wird für Notizen aufgezeichnet und live transkribiert.", "Ton und Video dieser Meeting-Seite werden für Notizen aufgezeichnet und live transkribiert."));
-  const n = botName(name);
-  if (live) {
-    return [
-      `Hi, I'm ${n}, ${owner ? `${owner}'s` : 'an'} AI notetaker. This call is recorded and transcribed live for notes. If you'd rather not be recorded, just say so here in chat (e.g. 'please don't record') and I'll stop both and delete the recording.`,
-      `Hallo, ich bin ${n}, ${owner ? `KI-Notizassistent von ${owner}` : 'ein KI-Notizassistent'}. Dieser Anruf wird für Notizen aufgezeichnet und live transkribiert. Wenn ihr nicht aufgenommen werden wollt, schreibt es einfach hier in den Chat (z. B. „bitte nicht aufnehmen“), dann stoppe ich beides und lösche die Aufnahme.`,
-    ];
-  }
+// The built-in notice is in English and German and can include the configured owner.
+export function announcement(owner, { live = false, video = false, optOutDetection = true } = {}) {
+  const notetakerEn = owner ? `${owner}'s AI notetaker` : 'An AI notetaker';
+  const notetakerDe = owner ? `Der KI-Notizassistent von ${owner}` : 'Ein KI-Notizassistent';
+  const captureEn = video ? 'audio and video of this meeting page' : 'the audio of this call';
+  const captureDe = video ? 'Ton und Video dieser Meeting-Seite' : 'den Ton dieses Anrufs';
+  const liveEn = live ? ' and transcribing the audio live' : '';
+  const liveDe = live ? ' und transkribiert den Ton live' : '';
+  const stoppedEn = live ? 'the recording and live transcription stop, and the recording and transcript are deleted' : 'the recording stops and is deleted';
+  const stoppedDe = live ? 'Dann werden Aufnahme und Live-Transkription gestoppt und Aufnahme und Transkript gelöscht.' : 'Dann wird die Aufnahme gestoppt und gelöscht.';
+  const objectionEn = optOutDetection ? `say so here in chat (e.g. 'please don't record') and ${stoppedEn}.` : 'tell the meeting organizer.';
+  const objectionDe = optOutDetection ? `schreibt es einfach hier in den Chat (z. B. „bitte nicht aufnehmen“). ${stoppedDe}` : 'sagt der Meeting-Leitung Bescheid.';
   return [
-    `Hi, I'm ${n}, ${owner ? `${owner}'s` : 'an'} AI notetaker. I'm recording audio for notes. If you'd rather not be recorded, just say so here in chat (e.g. 'please don't record') and I'll stop and delete the recording.`,
-    `Hallo, ich bin ${n}, ${owner ? `KI-Notizassistent von ${owner}` : 'ein KI-Notizassistent'}. Ich nehme den Ton für Notizen auf. Wenn ihr nicht aufgenommen werden wollt, schreibt es einfach hier in den Chat (z. B. „bitte nicht aufnehmen“), dann stoppe und lösche ich die Aufnahme.`,
+    `${notetakerEn} is recording ${captureEn} for notes${liveEn}. If you'd rather not be recorded, ${objectionEn}`,
+    `${notetakerDe} zeichnet ${captureDe} für Notizen auf${liveDe}. Wenn ihr nicht aufgenommen werden wollt, ${objectionDe}`,
   ];
 }
 export const CONFIRM_DELETED = 'Recording stopped and deleted. / Aufnahme gestoppt und gelöscht.';
@@ -207,8 +207,8 @@ export class Meetings {
   // audio: {unsupported() -> reason|null, open() -> {browserEnv, args?, record(file), close()}, needsHeadful};
   // platformFor(url) -> platform|null; bus: EventBus (meeting events).
   constructor({ cfg, manager, bus, audio = pulseAudio, platformFor = (url) => PLATFORMS.find((p) => p.matches(url)) || null,
-    now = Date.now, pollMs = POLL_MS, aloneMs = ALONE_MS, aloneLeaveMs = ALONE_LEAVE_MS, speechGraceMs = SPEECH_GRACE_MS, speakerDrainMs = 2000, diskStat = fs.statfsSync }) {
-    Object.assign(this, { cfg, manager, bus, audio, platformFor, now, pollMs, aloneMs, aloneLeaveMs, speechGraceMs, speakerDrainMs, diskStat });
+    now = Date.now, pollMs = POLL_MS, aloneMs = DEFAULTS.first_joiner_wait_sec * 1000, aloneLeaveMs = DEFAULTS.alone_leave_sec * 1000, speechGraceMs = SPEECH_GRACE_MS, speakerDrainMs = 2000, diskStat = fs.statfsSync }) {
+    Object.assign(this, { cfg, manager, bus, audio, platformFor, now, pollMs, speechGraceMs, speakerDrainMs, diskStat });
     this.dir = path.join(cfg.dataDir, 'recordings');
     this.active = new Map(); // id -> meeting
     this.dryRuns = new Set(); // dry runs in progress: {tenant, session} (capacity)
@@ -217,7 +217,9 @@ export class Meetings {
     // Live transcript minutes per tenant and day (LIVE_TRANSCRIPT_DAILY_MIN).
     this.usage = new TranscriptUsage({ file: path.join(cfg.dataDir, 'live-transcript-usage.json'), tz: cfg.tz, capMin: cfg.liveTranscriptDailyMin ?? 180, now });
     // Speech settings per tenant (speech_settings_get/set): what a call leaves out.
-    this.settings = new SpeechSettings(cfg);
+    this.settings = new SpeechSettings(cfg, {
+      ...DEFAULTS, alone_leave_sec: aloneLeaveMs / 1000, first_joiner_wait_sec: aloneMs / 1000,
+    });
     this.ackCache = new Map(); // acknowledgement clips: JSON [tts, phrase] -> {text, clip, error, failedAt}
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     this.links = new RecordingLinks({ cfg, resolve: (tenant, id, kind) => {
@@ -253,14 +255,20 @@ export class Meetings {
   // Deletes a recording for good. The marker is written first and stays (RECORDING_RETENTION_DAYS): a recorder that
   // opens its file only after the unlink, or a crash before it is stopped, cannot bring the recording back, because
   // recordingFile refuses a marked id and the sweep removes what reappeared under it.
+  // A marker that cannot be written (a full disk: video fills it) does not keep the files: they are removed all the
+  // same, and the failure is thrown afterwards.
   forget(tenant, id) {
     const f = this.file(tenant, id);
-    fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(`${recordingBase(f)}.deleted`, '', { mode: 0o600 });
+    let failed = null;
+    try {
+      fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(`${recordingBase(f)}.deleted`, '', { mode: 0o600 });
+    } catch (e) { failed = e; }
     for (const ext of ['ogg', 'webm']) fs.rmSync(`${recordingBase(f)}.${ext}`, { force: true });
     fs.rmSync(speakerFile(f), { force: true });
     const m = this.active.get(id) || this.ended.get(id);
     if (m?.tenant === tenant) { m.speakerTimeline = null; m.speakerTimelineCount = 0; }
+    if (failed) throw failed;
   }
 
   emit(m, kind, data) {
@@ -299,6 +307,15 @@ export class Meetings {
 
   // Capacity, synchronously: a meeting still setting up (audio server, browser launch) has no session yet but will
   // need one, so it counts. No audio server starts for a meeting that could not get a session.
+  // The live transcript backend for this tenant: the installation's (LIVE_TRANSCRIPT_BACKEND or the key that is set),
+  // or OpenRouter when that is ElevenLabs and the tenant has no access to the installation ElevenLabs key; null: none.
+  liveBackend(tenant) {
+    const backend = this.cfg.liveTranscriptBackend;
+    if (backend === 'elevenlabs' && elevenLabsAllowed(this.cfg, tenant)) return backend;
+    // Also null where this process holds no OpenRouter key (a sandboxed worker that was not handed one).
+    return backend && this.cfg.openrouter ? 'openrouter' : null;
+  }
+
   capacity(tenant) {
     // Dry runs that have not got their session yet count like meetings still setting up.
     const starting = [...this.active.values(), ...this.dryRuns].filter((x) => !x.session && !x.finishing && !x.handedOver);
@@ -309,8 +326,9 @@ export class Meetings {
 
   // dry_run: loads the meeting page exactly as a join would (same profile, engine, devices and language) and reports
   // what Bosun sees there (platform.inspect): the lobby kind, the button it would click, microphone and camera,
-  // whether a challenge is shown. Nothing is joined: the session is closed again right after.
-  async inspect(tenant, { url, profile, engine }) {
+  // and whether a challenge is shown. Meet can admit the profile on load. The session is closed right after.
+  async inspect(tenant, { url, profile, engine, liveTranscript }) {
+    if (liveTranscript && !elevenLabsAllowed(this.cfg, tenant) && !this.liveBackend(tenant)) throw new Error(LIVE_TRANSCRIPT_DENIED);
     const checked = await this.check(tenant, { url, profile, engine });
     const { platform, eng } = checked;
     url = checked.url;
@@ -340,7 +358,10 @@ export class Meetings {
         const u = new URL(s.page.url());
         return { ...seen, page: `${u.origin}${u.pathname}`, title: await s.page.title().catch(() => '') };
       });
-      return { dry_run: true, platform: platform.name, ...(profile ? { profile } : {}), engine: eng, ...r, note: 'nothing was joined or clicked except the page\'s own tips and device questions' };
+      const note = platform.name === 'meet' && r.state === 'admitted'
+        ? 'Meet admitted the profile on load. Bosun verified microphone and camera were off and closed the session.'
+        : 'nothing was joined or clicked except the page\'s own tips and device questions';
+      return { dry_run: true, platform: platform.name, ...(profile ? { profile } : {}), engine: eng, ...r, note };
     })();
     // The slot stays tracked until its cleanup is done, so shutdown can wait for it.
     slot.task = task.finally(async () => {
@@ -354,10 +375,9 @@ export class Meetings {
 
   // Starts joining; resolves once the join request is out (state waiting or admitted), or rejects with the reason the
   // meeting could not be joined (denied, not a meeting page, no audio, ...).
-  async join(tenant, { url, name = 'Glassy (notetaker)', announceText, announce = 'chat', maxWaitAdmitMin = 10, profile, engine, leaveOnOptOut = true, aloneLeaveSec = null,
+  async join(tenant, { url, name, announceText, announce, ownerName, maxWaitAdmitMin = 10, profile, engine, optOutDetection, leaveOnOptOut = true, aloneLeaveSec, firstJoinerWaitSec,
     liveTranscript = false, transcriptPartials = true, vadSilenceS, recordVideo = false, videoFps = 2, settings: perCall = {} }) {
     validateVideo(recordVideo, videoFps);
-    if (!ANNOUNCE_MODES.includes(announce)) throw new Error(`announce must be one of ${ANNOUNCE_MODES.join(', ')}`);
     // Speech settings for this meeting only (PER_CALL), over the tenant's.
     const overrides = {};
     for (const [k, v] of Object.entries(perCall || {})) {
@@ -369,10 +389,35 @@ export class Meetings {
       overrides[k] = v;
     }
     if (vadSilenceS !== undefined && SETTINGS.vad_silence_s(vadSilenceS)) throw new Error(SETTINGS.vad_silence_s(vadSilenceS));
-    vadSilenceS ??= this.settings.effective(tenant).values.vad_silence_s;
+    const defaults = this.settings.effective(tenant);
+    const call = {
+      bot_name: name || undefined, announce, announce_text: announceText, owner_name: ownerName,
+      optout_detection: optOutDetection, alone_leave_sec: aloneLeaveSec, first_joiner_wait_sec: firstJoinerWaitSec,
+    };
+    const meetingSettings = {};
+    for (const key of Object.keys(MEETING_DEFAULTS)) {
+      const value = call[key];
+      if (value != null) {
+        const error = SETTINGS[key](value);
+        if (error) throw new Error(error);
+        meetingSettings[key] = { value, source: 'call' };
+      } else {
+        meetingSettings[key] = { value: defaults.values[key], source: defaults.from[key] };
+      }
+    }
+    const announceMode = meetingSettings.announce.value;
+    const optOutMode = meetingSettings.optout_detection.value ? 'on' : 'off';
+    const notice = meetingSettings.announce_text.value;
+    meetingSettings.announce_text.value = notice ? [notice] : announcement(
+      meetingSettings.owner_name.value, { live: liveTranscript, video: recordVideo, optOutDetection: optOutMode === 'on' },
+    );
+    vadSilenceS ??= defaults.values.vad_silence_s;
+    let liveBackend = null;
     if (liveTranscript) {
-      if (!this.cfg.elevenlabs) throw new Error('live_transcript needs ElevenLabs (ELEVENLABS_API_KEY is not set on this Bosun); join without it');
-      if (nodeDebugOn()) throw new Error(`live_transcript is refused: ${NODE_DEBUG_REFUSED}`);
+      liveBackend = this.liveBackend(tenant);
+      if (!liveBackend && !elevenLabsAllowed(this.cfg, tenant)) throw new Error(LIVE_TRANSCRIPT_DENIED);
+      if (!liveBackend) throw new Error('live_transcript needs ElevenLabs or OpenRouter (neither ELEVENLABS_API_KEY nor OPENROUTER_API_KEY is set on this Bosun); join without it');
+      if (nodeDebugOn()) throw new Error(`live_transcript is refused: ${liveBackend === 'openrouter' ? OPENROUTER_NODE_DEBUG_REFUSED : NODE_DEBUG_REFUSED}`);
       if (this.usage.left(tenant) <= 0) throw new Error(`the daily live transcript limit (${this.usage.capSec / 60} min) is used up for today; join without live_transcript`);
     }
     const checked = await this.check(tenant, { url, profile, engine });
@@ -386,12 +431,12 @@ export class Meetings {
     this.capacity(tenant);
     const id = `m${crypto.randomBytes(6).toString('hex')}`;
     const m = {
-      id, tenant, url, name, platform, profile: profile || null, engine: eng, owner: `meeting:${id}`, leaveOnOptOut,
+      id, tenant, url, name: meetingSettings.bot_name.value, platform, profile: profile || null, engine: eng, owner: `meeting:${id}`, optOutMode, leaveOnOptOut,
       recordVideo, videoFps, videoReserved: recordVideo,
-      aloneLeaveMs: aloneLeaveSec !== null ? aloneLeaveSec * 1000 : this.aloneLeaveMs, othersSeen: false,
-      announce: announceText ? [announceText] : announcement(name, this.cfg.meetingOwner, { live: liveTranscript, video: recordVideo }),
-      live: liveTranscript, partials: transcriptPartials, vadSilenceS, transcript: null, speech: null, speechSeq: 0,
-      announceMode: announce, announced: { sent_to: null, failures: [] }, chatTo: announce === 'host' ? 'host' : 'everyone', chatError: null,
+      aloneLeaveSec: meetingSettings.alone_leave_sec.value, firstJoinerWaitSec: meetingSettings.first_joiner_wait_sec.value, othersSeen: false,
+      meetingSettings, announce: meetingSettings.announce_text.value,
+      live: liveTranscript, liveBackend, partials: transcriptPartials, vadSilenceS, transcript: null, speech: null, speechSeq: 0,
+      announceMode, announced: { sent_to: null, failures: [] }, chatTo: announceMode === 'host' ? 'host' : 'everyone', chatError: null,
       maxWaitMs: maxWaitAdmitMin * 60_000, state: 'joining', reason: null, error: null,
       createdAt: this.now(), admittedAt: null, endedAt: null, rig: null, session: null, rec: null, stopping: null, recMs: 0, file: null, deleted: false,
       info: {}, noRecord: false, chat: [], chatSeq: 0, chatTexts: new Map(), pendingOwn: [], echoes: new Map(), participants: null, aloneSince: null, optedOut: null, chatKey: `__b${crypto.randomBytes(8).toString('hex')}`,
@@ -404,8 +449,8 @@ export class Meetings {
       speakerKey: `__s${crypto.randomBytes(8).toString('hex')}`, speakerLog: [], speakerTimer: null, speakersSeen: false, lastNamedAt: 0,
       // Turns: finals held for more of the same turn (turn_hold_ms), speech heard since the last turn went to the agent,
       // the open segment's text (what a barge-in counts from), what Bosun said lately (its own voice coming back).
-      hold: null, lastHumanAt: 0, heardSeq: 0, lastTurnSeq: 0, partialNow: null, saidRecent: [], bargeIns: 0, interrupts: 0,
-      // The last turn the agent was given ({seq, segs, speaker, at}), the newest turn it answered, turns reopened.
+      hold: null, lastHumanAt: 0, heardSeq: 0, lastFinalSeq: 0, lastTurnSeq: 0, partialNow: null, saidRecent: [], bargeIns: 0, interrupts: 0,
+      // The latest delivered revision, the newest turn the agent answered, and turns reopened.
       lastTurn: null, answeredSeq: 0, extendedSeqs: new Set(), turnsExtended: 0, publishesDropped: 0,
       // Speech settings for this meeting only (meeting_join), speculative streams (speculative_speech).
       overrides, specStreams: new Map(), specSpoken: 0, specCancelled: 0,
@@ -467,11 +512,11 @@ export class Meetings {
     transition(m, 'admitted');
     m.admittedAt = this.now();
     m.joined.resolve();
-    // Consent first: the chat hears about the recording before it starts. The chat is watched in every announce mode.
+    // Handle announcements before recording. The chat is watched in every announce mode.
     await this.page(m, async (p) => {
       if (platform.afterAdmit) await platform.afterAdmit(p); // Zoom: computer audio joined, mic and camera off
       m.participants = await platform.participants(p);
-      if (m.participants > 1) m.othersSeen = true; // someone else was here: leaving after alone_leave_sec once they go
+      if (m.participants > 1) m.othersSeen = true;
       // A chat that won't open (turned off by the host) is no reason to leave; the announcement then says why it failed.
       await platform.openChat(p).catch((e) => { m.chatError = oneLine(e); });
       await platform.watchChat(p, m.chatKey);
@@ -578,9 +623,14 @@ export class Meetings {
   startTranscript(m) {
     if (!m.live || m.transcript || m.noRecord || m.optedOut || m.state === 'ended') return;
     if (!m.rig.capture) { m.transcriptError = 'this audio backend cannot capture the meeting audio'; return; }
-    m.transcript = new LiveTranscript({
-      apiKey: this.cfg.elevenlabs.apiKey, baseUrl: this.cfg.elevenlabs.baseUrl, source: m.rig.capture(), tenant: m.tenant, usage: this.usage,
-      partials: true, vadSilenceS: m.vadSilenceS, now: this.now,
+    // ElevenLabs' realtime socket (partials and finals; it checks the tenant again before attaching the key), or
+    // OpenRouter's transcription endpoint (finals only, a request per pause).
+    const backend = m.liveBackend || this.liveBackend(m.tenant);
+    if (!backend) { m.transcriptError = LIVE_TRANSCRIPT_DENIED; return; }
+    const { apiKey, baseUrl, model, zdr } = this.cfg.openrouter || {};
+    m.transcript = new (backend === 'openrouter' ? OpenRouterTranscript : LiveTranscript)({
+      ...(backend === 'openrouter' ? { apiKey, baseUrl, model, zdr, socketPath: this.cfg.providerSockets?.openrouter } : { cfg: this.cfg }),
+      source: m.rig.capture(), tenant: m.tenant, usage: this.usage, partials: true, vadSilenceS: m.vadSilenceS, now: this.now,
       on: {
         // Never thrown into the transcript's socket or timers (that would end the process): the text is emitted as it was.
         partial: (seg) => { try { this.onPartial(m, seg); } catch (e) { console.error(`bosun meeting ${m.id}: partial: ${oneLine(e)}`); } },
@@ -634,7 +684,11 @@ export class Meetings {
         const named = [p?.turn_seq, p?.metadata?.turn_seq].find((x) => Number.isInteger(x) && x >= 0 && x <= m.lastTurnSeq);
         const turn = named ?? m.lastTurnSeq;
         const superseded = m.extendedSeqs.has(turn) || (m.heardSeq > m.lastTurnSeq && (!!m.hold || this.now() - m.lastHumanAt < STALE_HEARD_MS));
-        const receipt = (r = {}) => ({ messageId: `${m.id}:out${++m.channelMsgs}`, superseded_by_new_speech: superseded, turn_seq: turn, last_turn_seq: m.lastTurnSeq, ...r });
+        const receipt = (r = {}) => {
+          const { warning } = this.tts(m.tenant);
+          return { messageId: `${m.id}:out${++m.channelMsgs}`, superseded_by_new_speech: superseded,
+            turn_seq: turn, last_turn_seq: m.lastTurnSeq, ...(warning ? { warning } : {}), ...r };
+        };
         const spec = this.specPublish(m, text, p, turn);
         if (spec?.dropped) {
           this.inCall(m, 'speaking');
@@ -889,7 +943,7 @@ export class Meetings {
     if (m.prepared.has(key)) return;
     for (const [k, x] of m.prepared) if (x.done && this.now() - x.at > PREPARED_MS) m.prepared.delete(k);
     if (m.prepared.size >= PREPARED_MAX) return;
-    const e = { at: this.now(), done: false, wav: synthesizeWav(this.cfg, { text: t, ...tts }) };
+    const e = { at: this.now(), done: false, wav: synthesizeWav(this.cfg, { tenant: m.tenant, text: t, ...tts }) };
     e.wav.then(() => { e.done = true; }, () => { m.prepared.delete(key); });
     m.prepared.set(key, e);
   }
@@ -902,24 +956,29 @@ export class Meetings {
     const key = this.preparedKey(tts, text);
     const e = m.prepared.get(key);
     if (e && this.now() - e.at <= PREPARED_MS) { m.prepared.delete(key); return e.wav; }
-    return synthesizeWav(this.cfg, { text, ...tts });
+    return synthesizeWav(this.cfg, { tenant: m.tenant, text, ...tts });
   }
 
   // A partial of the live transcript: a bosun:meeting-transcript event (transcript_partials, transcript_events) and,
   // with agent_partials, at most every agent_partials_interval_s on the channel.
   onPartial(m, seg) {
+    if (seg.seq <= m.lastFinalSeq || seg.seq < m.partialNow?.seq ||
+        (seg.seq === m.partialNow?.seq && seg.text === m.partialNow.text)) return;
     const d = this.settings.effective(m.tenant).values;
     this.maybeBargeIn(m, seg, d);
     const human = this.heard(m, seg);
-    this.openSegment(m, seg, human);
-    if (human) this.maybeExtend(m, seg, d);
+    const spoken = { ...seg, ...this.speakerFor(m, seg, { open: true }) };
+    this.openSegment(m, spoken, human);
+    if (human) this.maybeExtend(m, spoken, d);
     // New speech while a turn is held: it waits for this speech's final (or TURN_PARTIAL_WAIT_MS after the pause).
-    if (human && m.hold && seg.seq > m.hold.lastSeq) this.holdFor(m, this.partialWait(m, d));
+    if (human && m.hold && seg.seq > m.hold.lastSeq && !differentSpeaker(m.hold.speaker, spoken.speaker)) {
+      this.holdFor(m, this.partialWait(m, d));
+    }
     const onChannel = m.channelOpen && this.bus?.channelReady?.(m.tenant, m.channelId);
     if (m.partials && d.transcript_events !== 'never' && !(d.transcript_events === 'auto' && onChannel)) this.emitLive(m, 'transcript', seg);
     if (!onChannel || !d.agent_partials || this.now() - m.partialSentAt < d.agent_partials_interval_s * 1000) return;
     m.partialSentAt = this.now();
-    this.incoming(m, { ...seg, ...this.speakerFor(m, seg, { open: true }) }).catch(() => {});
+    this.incoming(m, spoken).catch(() => {});
   }
 
   // A final of the live transcript, stamped with who the page showed speaking: held turn_hold_ms (turn_hold_complete_ms
@@ -928,6 +987,10 @@ export class Meetings {
   // Someone else's final ends the turn held before it.
   onFinal(m, seg) {
     Object.assign(seg, this.speakerFor(m, seg));
+    // Scribe segment numbers span socket reconnects and are ordered across speakers in this meeting.
+    // Ignore a replay before it can change barge-in, hold or publish state.
+    if (seg.seq <= m.lastFinalSeq) return;
+    m.lastFinalSeq = seg.seq;
     const d = this.settings.effective(m.tenant).values;
     this.maybeBargeIn(m, seg, d);
     const human = this.heard(m, seg);
@@ -935,7 +998,7 @@ export class Meetings {
     if (!human) { if (words(seg.text).length) seg.echo = true; return this.deliver(m, seg, d); }
     if (d.turn_hold_ms && !m.finishing && m.state !== 'ended') this.maybeExtend(m, seg, d);
     if (!d.turn_hold_ms || m.finishing || m.state === 'ended') { this.flushHold(m); return this.deliver(m, seg, d); }
-    if (m.hold && m.hold.speaker && seg.speaker && m.hold.speaker !== seg.speaker) this.flushHold(m);
+    if (m.hold && differentSpeaker(m.hold.speaker, seg.speaker)) this.flushHold(m);
     const h = m.hold ??= { segs: [], timer: null, first: this.now(), gen: m.consentGen, speaker: null };
     h.segs.push(seg);
     h.lastSeq = seg.seq;
@@ -943,7 +1006,7 @@ export class Meetings {
     h.speaker ??= seg.speaker || null;
     // A later segment already being said (its partial came before this final's timestamped copy) holds it like a
     // partial during the hold would.
-    const later = m.partialNow && m.partialNow.seq > seg.seq && m.partialNow.human;
+    const later = m.partialNow?.seq > seg.seq && m.partialNow.human && !differentSpeaker(h.speaker, m.partialNow.speaker);
     const ms = later ? this.partialWait(m, d) : this.turnComplete(seg.text) ? Math.min(d.turn_hold_complete_ms, d.turn_hold_ms) : d.turn_hold_ms;
     if (!ms || this.now() - h.first >= TURN_MAX_MS) return this.flushHold(m);
     this.holdFor(m, ms);
@@ -951,42 +1014,49 @@ export class Meetings {
 
   // The newest segment heard (a final never replaces a later segment's partial): what a barge-in counts from.
   openSegment(m, seg, human) {
-    if (!m.partialNow || seg.seq >= m.partialNow.seq) m.partialNow = { seq: seg.seq, text: seg.text, human };
+    if (!m.partialNow || seg.seq >= m.partialNow.seq) m.partialNow = { seq: seg.seq, text: seg.text, speaker: seg.speaker, human };
   }
 
   partialWait(m, d) { return Math.max(d.turn_hold_ms, m.vadSilenceS * 1000 + TURN_PARTIAL_WAIT_MS); }
 
   // Still thinking (addendum to item 3): the speaker goes on after their turn went to the agent and before it answered
   // it (no publish, no meeting_speak for it, nothing of Bosun's but an acknowledgement playing), within turn_extend_s.
-  // The turn is reopened: it is held again with what comes now and goes once more, merged (extends_turn), when they
-  // are done. The agent hears at once (bosun:meeting-turn-extended); its publishes for the old turn are dropped
+  // Hold the new speech separately from the previous revision. The agent hears at once
+  // (bosun:meeting-turn-extended); its publishes for the old revision are dropped
   // (superseded_publish). The old turn's acknowledgement, if still to come, is not played; the merged turn gets one.
   maybeExtend(m, seg, d) {
     const t = m.lastTurn;
     // A turn whose text was forgotten since (a deletion) is never reopened: its text would be sent again.
-    if (!t || t.gen !== m.consentGen || !d.turn_extend_s || !d.turn_hold_ms || seg.seq <= t.seq || m.hold || m.extendedSeqs.has(t.seq) || m.answeredSeq >= t.seq) return;
+    if (!t || t.gen !== m.consentGen || seg.seq <= t.seq) return;
+    if (differentSpeaker(t.speaker, seg.speaker)) t.sealed = true;
+    if (t.sealed || m.hold || m.answeredSeq >= t.seq || !d.turn_extend_s || !d.turn_hold_ms) return;
+    if (t.reopens >= d.turn_max_reopens) { t.sealed = true; return; }
     if (this.now() - t.at > d.turn_extend_s * 1000 || (m.speech && m.speech.kind !== 'ack')) return;
-    const who = seg.speaker || this.speakerFor(m, seg, { open: !seg.final }).speaker || null;
-    if (t.speaker && who && t.speaker !== who) return; // someone else: a turn of their own
+    t.reopens++;
+    t.sealed = t.reopens >= d.turn_max_reopens;
     m.extendedSeqs.add(t.seq);
     if (m.extendedSeqs.size > 50) m.extendedSeqs.delete(m.extendedSeqs.values().next().value);
     m.turnsExtended++;
     if (m.ackTimer) m.lastAck = 0; // a clip that never played doesn't hold back the real end's (one played already does)
     clearTimeout(m.ackTimer);
     m.ackTimer = null;
-    m.hold = { segs: [...t.segs], timer: null, first: this.now(), gen: t.gen, speaker: t.speaker, lastSeq: t.seq, lastAt: this.now(), extends: t.seq };
+    m.hold = { segs: [], timer: null, first: this.now(), gen: t.gen, speaker: t.speaker || seg.speaker, lastSeq: t.seq, previous: t };
     this.holdFor(m, this.partialWait(m, d));
-    const text = t.segs.map((x) => x.text).join(' ');
-    const data = { turn_seq: t.seq, turn_text: text, text_so_far: seg.text, ...(who ? { speaker: who } : {}) };
+    this.turnNotice(m, t, d, 'turn-extended', m.hold.speaker);
+  }
+
+  turnNotice(m, t, d, kind, speaker = t.speaker) {
+    const extended = kind === 'turn-extended';
+    const data = { turn_id: t.id, revision: t.revision + (extended ? 1 : 0), turn_seq: t.seq, reopen_attempt: t.reopens, speaker: speaker || null };
     if (m.channelOpen && this.bus?.channelReady?.(m.tenant, m.channelId)) {
       this.bus.channelIncoming(m.tenant, m.channelId, [{
-        channelId: m.channelId, messageId: `${m.id}:ext${t.seq}`, threadId: m.id,
+        channelId: m.channelId, messageId: `${t.id}:${kind}:${t.reopens}`, threadId: m.id,
         author: { id: 'bosun', name: botName(m.name) }, timestamp: new Date(this.now()).toISOString(),
-        content: [{ type: 'text', text: `(${who || 'the speaker'} went on after "${text}": "${seg.text}" — wait for the whole turn; it comes again, merged, when they are done)` }],
-        metadata: { meeting_id: m.id, platform: m.platform.name, turn_extended: true, ...data },
-        tags: ['bosun:meeting-turn-extended', `bosun:meeting=${m.id}`],
+        content: [{ type: 'text', text: extended ? 'The speaker continued. Wait for the next turn revision.' : 'No new speech was committed. The previous revision can be answered.' }],
+        metadata: { meeting_id: m.id, platform: m.platform.name, turn_extended: extended, ...data },
+        tags: [`bosun:meeting-${kind}`, `bosun:meeting=${m.id}`],
       }]).catch(() => {});
-    } else if (d.transcript_events !== 'never') this.emitLive(m, 'turn-extended', data);
+    } else if (d.transcript_events !== 'never') this.emitLive(m, kind, data);
   }
 
   // A final that clearly ends a sentence: a question, or a sentence of at least three words with a full stop that
@@ -1017,12 +1087,22 @@ export class Meetings {
     m.hold = null;
     clearTimeout(h.timer);
     if (h.gen !== m.consentGen) return;
-    const seg = h.segs.length === 1 && !h.extends ? h.segs[0] : this.mergeTurn(m, h.segs);
-    if (h.extends) seg.extends_turn = h.extends;
-    // Reopened, but nothing came of it (Scribe committed nothing): the same turn again, answerable again.
-    if (h.extends && seg.seq === h.extends) m.extendedSeqs.delete(h.extends);
+    const d = this.settings.effective(m.tenant).values;
+    const previous = h.previous;
+    if (previous && !h.segs.length) {
+      m.extendedSeqs.delete(previous.seq);
+      this.maybeAck(m, previous, d);
+      this.turnNotice(m, previous, d, 'turn-restored', h.speaker);
+      return;
+    }
+    const segs = previous ? [...previous.segs, ...h.segs] : h.segs;
+    const seg = segs.length === 1 ? segs[0] : this.mergeTurn(m, segs);
+    if (previous) {
+      seg.extends_turn = previous.seq;
+      if (h.speaker) seg.speaker = h.speaker;
+    }
     seg.held_ms = this.now() - h.lastAt;
-    this.deliver(m, seg, this.settings.effective(m.tenant).values);
+    this.deliver(m, seg, d, previous);
   }
 
   mergeTurn(m, segs) {
@@ -1166,21 +1246,34 @@ export class Meetings {
 
   // A turn to the agent: acknowledged (ack_on_final), sent on the meeting's channel, and as a bosun:meeting-transcript
   // event unless the channel took it (transcript_events).
-  deliver(m, seg, d) {
+  deliver(m, seg, d, previous) {
     // Whether the turn names the agent (the join name, the account name the call shows, name_aliases). Bosun's own
     // voice coming back never does.
     if (seg.final) seg.addressed = !seg.echo && isAddressed(seg.text, this.aliases(m, d));
-    if (!seg.echo && seg.seq >= m.lastTurnSeq) { // Bosun's own voice is not someone's turn
-      m.lastTurnSeq = seg.seq;
-      m.lastTurn = { seq: seg.seq, segs: seg.merged_seqs ? (seg.parts || [seg]) : [seg], speaker: seg.speaker || null, at: this.now(), gen: m.consentGen };
+    let version;
+    if (!seg.echo) { // Bosun's own voice is not someone's turn
+      const id = previous?.id ?? turnMessageId(m, seg.seq);
+      const revision = previous ? previous.revision + 1 : 1;
+      version = { turn_id: id, revision, supersedes: previous ? turnMessageId(m, previous.seq) : null };
+      if (seg.seq >= m.lastTurnSeq) {
+        m.lastTurnSeq = seg.seq;
+        m.lastTurn = {
+          id, revision, seq: seg.seq, segs: seg.parts ?? [seg], text: seg.text, speaker: seg.speaker || null,
+          at: this.now(), gen: m.consentGen, reopens: previous?.reopens ?? 0, sealed: previous?.sealed ?? false,
+        };
+      }
     }
     if (!seg.echo) this.maybeAck(m, seg, d);
+    // Keep complete revisions on the transcript event lane. The channel can reconstruct an extension
+    // by appending the suffix to the revision named in supersedes.
+    const full = { ...seg, ...version };
     const onChannel = m.channelOpen && this.bus?.channelReady?.(m.tenant, m.channelId);
-    if (!onChannel) { if (d.transcript_events !== 'never') this.emitLive(m, 'transcript', seg); return; }
-    if (d.transcript_events === 'always') this.emitLive(m, 'transcript', seg);
+    if (!onChannel) { if (d.transcript_events !== 'never') this.emitLive(m, 'transcript', full); return; }
+    if (d.transcript_events === 'always') this.emitLive(m, 'transcript', full);
     // A text forgotten meanwhile (an opt-out, a deletion) is not sent as the event after all.
     const gen = m.consentGen;
-    this.incoming(m, seg).then((ok) => { if (!ok && d.transcript_events === 'auto' && gen === m.consentGen) this.emitLive(m, 'transcript', seg); }, () => {});
+    const channel = previous ? { ...full, text: seg.text.slice(previous.text.length) } : full;
+    this.incoming(m, channel).then((ok) => { if (!ok && d.transcript_events === 'auto' && gen === m.consentGen) this.emitLive(m, 'transcript', full); }, () => {});
   }
 
   // The names this meeting answers to, as addressed.mjs keys (kept until the names or the aliases change).
@@ -1195,15 +1288,17 @@ export class Meetings {
   async incoming(m, seg) {
     const who = seg.speaker || null;
     const msg = {
-      channelId: m.channelId, messageId: `${m.id}:${seg.seq}${seg.final ? '' : `:p${Math.round(this.now() % 1e9)}`}`, threadId: m.id,
+      channelId: m.channelId, messageId: `${turnMessageId(m, seg.seq)}${seg.final ? '' : `:p${Math.round(this.now() % 1e9)}`}`, threadId: m.id,
       author: { id: who ? `speaker:${who}` : 'meeting', name: who || 'Meeting' }, timestamp: seg.at || new Date(this.now()).toISOString(),
       content: [{ type: 'text', text: seg.text }],
       metadata: {
         meeting_id: m.id, platform: m.platform.name, seq: seg.seq, start_s: seg.start_s, end_s: seg.end_s, final: !!seg.final, ...(seg.lang ? { lang: seg.lang } : {}), ...(who ? { speaker: who } : {}), ...(seg.speakers ? { speakers: seg.speakers } : {}),
         ...(seg.final && !seg.echo ? { turn_seq: seg.seq } : {}), ...(seg.final ? { addressed: !!seg.addressed } : {}), ...(seg.extends_turn ? { extends_turn: seg.extends_turn } : {}),
+        ...(seg.turn_id ? { turn_id: seg.turn_id, revision: seg.revision, supersedes: seg.supersedes, text_mode: seg.supersedes ? 'append' : 'full' } : {}),
         ...(seg.merged_seqs ? { merged_seqs: seg.merged_seqs } : {}), ...(seg.held_ms !== undefined ? { held_ms: seg.held_ms } : {}), ...(seg.echo ? { echo_suspected: true } : {}),
       },
-      tags: ['bosun:meeting-transcript', `bosun:meeting=${m.id}`, ...(seg.final ? [] : ['bosun:partial']), ...(seg.echo ? ['bosun:echo-suspected'] : [])],
+      tags: ['bosun:meeting-transcript', `bosun:meeting=${m.id}`, ...(seg.final ? [] : ['bosun:partial']), ...(seg.echo ? ['bosun:echo-suspected'] : []),
+        ...(seg.final && seg.addressed ? ADDRESSED_TAGS : [])],
     };
     return this.bus.channelIncoming(m.tenant, m.channelId, [msg]);
   }
@@ -1220,7 +1315,7 @@ export class Meetings {
       if (e?.error && this.now() - e.failedAt > ACK_RETRY_MS) e = null;
       if (!e) {
         e = { text, clip: null, error: null, failedAt: 0 };
-        e.ready = synthesizeWav(this.cfg, { text, ...tts }).then((c) => { e.clip = c; }, (err) => { e.error = oneLine(err); e.failedAt = this.now(); });
+        e.ready = synthesizeWav(this.cfg, { tenant: m.tenant, text, ...tts }).then((c) => { e.clip = c; }, (err) => { e.error = oneLine(err); e.failedAt = this.now(); });
         this.ackCache.set(key, e);
         while (this.ackCache.size > ACK_CACHE) this.ackCache.delete(this.ackCache.keys().next().value);
       }
@@ -1367,9 +1462,9 @@ export class Meetings {
     const n = await this.page(m, (p) => m.platform.participants(p));
     m.participants = n;
     if (n !== null && n <= 1) {
-      // Everyone else left: leave soon (aloneLeaveMs). Nobody else has been here yet: wait longer for them (aloneMs).
+      // The first participant and the last departure have independent timers.
       m.aloneSince ??= this.now();
-      if (this.now() - m.aloneSince > (m.othersSeen ? m.aloneLeaveMs : this.aloneMs)) return this.finish(m, 'alone');
+      if (this.now() - m.aloneSince > 1000 * (m.othersSeen ? m.aloneLeaveSec : m.firstJoinerWaitSec)) return this.finish(m, 'alone');
     } else {
       m.aloneSince = null;
       if (n !== null && n > 1) m.othersSeen = true;
@@ -1409,9 +1504,13 @@ export class Meetings {
   // Posts in the chat (to: everyone, or the host) and remembers it, so the copy that shows up in the chat panel is
   // recognized as ours.
   async say(m, page, text, { to = m.chatTo } = {}) {
-    const e = m.echoes.get(text.trim()) || { count: 0, until: 0, norm: normalize(text) };
-    m.echoes.set(text.trim(), { ...e, count: e.count + 1, until: this.now() + ECHO_MS }); // see withoutOwn
-    m.pendingOwn.push(text.trim());
+    // Remembered as the chat panel's copy will be read (pollChat cleans every bubble: a leading "14:00:" and the
+    // panel's control labels go), or a post that starts with a time would come back as someone else's message, and
+    // "14:00: stop recording and wrap up" would opt Bosun out of its own meeting.
+    const sent = cleanChatText(text) || text.trim();
+    const e = m.echoes.get(sent) || { count: 0, until: 0, norm: normalize(sent) };
+    m.echoes.set(sent, { ...e, count: e.count + 1, until: this.now() + ECHO_MS }); // see withoutOwn
+    m.pendingOwn.push(sent);
     if (m.pendingOwn.length > 50) m.pendingOwn.shift();
     // The chat already failed to open once (at the join): a short second try, so the recording is not held up long.
     await m.platform.sendChat(page, text, { selfName: m.info.selfName || m.name, names: [m.name], to, ...(m.chatError ? { openTimeoutMs: 5000 } : {}) });
@@ -1484,11 +1583,15 @@ export class Meetings {
       const named = !!msg.sender && !SELF_SENDERS.test(msg.sender) && msg.sender !== m.name && msg.sender !== m.info.selfName;
       const rest = named ? msg.text : this.withoutOwn(m, msg.text);
       if (!normalize(rest)) continue;
-      const entry = { seq: ++m.chatSeq, at: new Date(this.now()).toISOString(), sender: msg.sender || null, text: msg.text, ...(edited ? { edited: true } : {}) };
+      // Whether the message names the agent, as a transcript final does (judged on what is not Bosun's own words).
+      // Never in the way of the objection check below: settings that cannot be read leave the message unmarked.
+      let addressed = false;
+      try { addressed = isAddressed(rest, this.aliases(m, this.settings.effective(m.tenant).values)); } catch (e) { console.error(`bosun meeting ${m.id}: chat addressed: ${oneLine(e)}`); }
+      const entry = { seq: ++m.chatSeq, at: new Date(this.now()).toISOString(), sender: msg.sender || null, text: msg.text, addressed, ...(edited ? { edited: true } : {}) };
       m.chat.push(entry);
       if (m.chat.length > MAX_CHAT) m.chat.shift();
-      this.emit(m, 'chat', { sender: entry.sender, text: entry.text, ...(edited ? { edited: true } : {}) });
-      if (!m.optedOut && matchOptOut(rest)) await this.optOut(m, entry);
+      this.emit(m, 'chat', { sender: entry.sender, text: entry.text, addressed, ...(edited ? { edited: true } : {}) });
+      if (m.optOutMode === 'on' && !m.optedOut && matchOptOut(rest)) await this.optOut(m, entry);
       if (m.state === 'ended') return;
     }
   }
@@ -1537,10 +1640,13 @@ export class Meetings {
     }
     // A deletion unlinks the file first, then stops the recorder (which holds it open): a crash in between leaves no
     // file for the next run to serve (recordingFile looks at the disk).
+    // Whatever fails on the way (the marker on a full disk), the recorder is still stopped and the meeting is still
+    // marked deleted: an objection must never end with the recording kept and served.
+    let unmarked = false;
     if (del && m.file) {
       this.links.revoke(m.tenant, m.id);
-      this.forget(m.tenant, m.id);
       m.deleted = true;
+      try { this.forget(m.tenant, m.id); } catch { unmarked = true; }
       m.file = null; m.videoFile = null;
     }
     const videoStopped = this.stopVideo(m, { del });
@@ -1548,6 +1654,9 @@ export class Meetings {
       m.stopping = rec;
       try {
         await (del ? rec.kill() : rec.stop());
+        // Without the marker nothing stops a file the recorder wrote meanwhile from being served: remove it again
+        // now that the recorder is gone.
+        if (unmarked) { try { this.forget(m.tenant, m.id); } catch (e) { console.error(`bosun meeting ${m.id}: the deletion marker could not be written (${e.code || 'error'}); the recording files were removed`); } }
         if (!del) await this.saveSpeakerTimeline(m, rec, stoppedAt).catch((e) => { m.speakerTimelineError = oneLine(e); });
       } finally { if (m.stopping === rec) m.stopping = null; }
     }
@@ -1590,7 +1699,9 @@ export class Meetings {
       const bytes = m.file ? fs.statSync(m.file, { throwIfNoEntry: false })?.size ?? 0 : 0;
       this.active.delete(m.id);
       this.ended.set(m.id, m);
-      if (this.ended.size > 50) this.ended.delete(this.ended.keys().next().value);
+      // The last 50 ended meetings of each tenant: one tenant's meetings never push another's out.
+      const mine = [...this.ended.values()].filter((x) => x.tenant === m.tenant);
+      if (mine.length > 50) this.ended.delete(mine[0].id);
       this.emit(m, 'ended', {
         reason, ...(m.error ? { error: m.error } : {}),
         duration_s: Math.round(((m.endedAt - (m.admittedAt ?? m.endedAt))) / 1000),
@@ -1609,13 +1720,16 @@ export class Meetings {
       meeting_id: m.id, platform: m.platform.name, url: m.url, state: m.state, ...(m.info.joinedAs ? { joined_as: m.info.joinedAs } : {}),
       ...(m.info.warning ? { warning: m.info.warning } : {}),
       ...(m.reason ? { reason: m.reason } : {}), ...(m.error ? { error: m.error } : {}),
-      participants: m.participants, recording_seconds: Math.round(recMs / 1000),
+      participants: m.participants, alone_leave_sec: m.aloneLeaveSec, first_joiner_wait_sec: m.firstJoinerWaitSec,
+      recording_seconds: Math.round(recMs / 1000),
       video: { on: !!m.videoRec, fps: m.videoFps ?? 2, bytes: m.videoFile ? fs.statSync(m.videoFile, { throwIfNoEntry: false })?.size ?? 0 : 0, ...(m.videoError ? { error: m.videoError } : {}) },
       speaker_timeline: { intervals: this.timelineCount(m), ...(m.speakerTimelineError ? { error: m.speakerTimelineError } : {}) },
       recording: m.file ? { path: m.file, bytes, ...(m.state === 'ended' && bytes ? { next: `call recording_get { meeting_id: "${m.id}" }` } : {}) } : m.deleted ? 'deleted' : null,
       ...(m.recError ? { recording_error: m.recError } : {}),
       ...(m.optedOut ? { opted_out: { sender: m.optedOut.sender, at: m.optedOut.at } } : {}),
-      announce: { mode: m.announceMode, sent_to: m.announced.sent_to, ...(m.announced.failures.length ? { reason: m.announced.failures[0].reason, failures: m.announced.failures } : {}) },
+      meeting_settings: m.meetingSettings,
+      optout: { mode: m.optOutMode, source: m.meetingSettings.optout_detection.source },
+      announce: { mode: m.announceMode, source: m.meetingSettings.announce.source, sent_to: m.announced.sent_to, ...(m.announced.failures.length ? { reason: m.announced.failures[0].reason, failures: m.announced.failures } : {}) },
       ...(m.chatError ? { chat_error: m.chatError } : {}),
       ...(m.live ? { live_transcript: m.transcript ? m.transcript.status() : { state: m.transcriptError ? 'unavailable' : m.state === 'ended' || m.noRecord ? 'off' : 'not-started', ...(m.transcriptError ? { error: m.transcriptError } : {}) } } : {}),
       ...(m.speech ? { speaking: { utterance_id: m.speech.id, ...(m.speech.kind !== 'speak' ? { kind: m.speech.kind } : {}), state: m.speech.state, ...(m.speech.seconds ? { duration_s: m.speech.seconds } : {}) } } : {}),
@@ -1674,7 +1788,10 @@ export class Meetings {
   // What a call leaves out of backend, voice and model: the tenant's speech settings, then the environment, then
   // Bosun's defaults.
   tts(tenant, { backend, voice, model, lang } = {}) {
-    const d = this.settings.effective(tenant).values;
+    const { values: d, elevenlabs, warning } = this.settings.effective(tenant);
+    if (elevenlabs && (backend === 'elevenlabs' || (backend == null && warning))) {
+      return { backend: 'supertonic', voice: d.supertonic_voice ?? undefined, lang, warning: ELEVENLABS_FALLBACK };
+    }
     backend ??= d.backend;
     if (model !== undefined && backend !== 'elevenlabs') throw new Error('model is an ElevenLabs model id: only with backend "elevenlabs"');
     model ??= d.elevenlabs_model;
@@ -1705,7 +1822,7 @@ export class Meetings {
   // open, so more text is added while it plays, until it has played out with nothing new), 'ack' (a cached clip).
   // m.speech is this utterance from the start (synchronously), so what comes next sees it.
   // whole: the text is one piece (a sentence synthesized ahead as it is).
-  async utter(m, { text, audioFileId, clip, clipText, backend, voice, lang, model, autoMute = true, interrupt = false, wait = false, kind = 'speak', open = false, whole = false }) {
+  async utter(m, { text, audioFileId, clip, clipText, backend, voice, lang, model, warning, autoMute = true, interrupt = false, wait = false, kind = 'speak', open = false, whole = false }) {
     if (kind !== 'ack') { clearTimeout(m.ackTimer); m.ackTimer = null; } // the agent speaks: no acknowledgement now
     const prev = m.speech;
     const t0 = this.now();
@@ -1764,7 +1881,7 @@ export class Meetings {
     if (fail) {
       const r = await this.endUtterance(m, u, u.cancelled ? 'interrupted' : 'failed', fail, { t0 });
       if (u.cancelled) return r;
-      throw new Error(`nothing was said: ${oneLine(fail)}`);
+      throw new Error(`nothing was said: ${oneLine(fail)}${text && warning ? ` (${warning})` : ""}`);
     }
     const head = a.value;
     const pcm = !!(text || clip);
@@ -1820,6 +1937,7 @@ export class Meetings {
     const started = {
       meeting_id: m.id, utterance_id: u.id, speaking: u.state === 'speaking', duration_s: Math.round(u.seconds * 100) / 100, source: clip ? 'ack' : text ? backend : 'file',
       ...(head.voice ? { voice: head.voice } : {}), ...(text && backend === 'elevenlabs' ? { model } : {}), ...(text ? { pieces: count } : {}),
+      ...(text && warning ? { warning } : {}),
       prepare_ms: prepMs, start_ms: u.startedAt - t0, ...(text ? { synth_ms: this.now() - t0 } : {}), ...(count > 1 ? { gap_ms: gapMs } : {}),
       unmuted: !!m.speechUnmuted,
       ...(error ? { error: `cut short, the rest could not be synthesized: ${oneLine(error)}` } : {}),
@@ -2110,7 +2228,8 @@ export class Meetings {
     if (existed || m || fs.existsSync(speakerFile(f))) this.forget(tenant, id);
     if (m && m.file === f) { m.file = null; m.videoFile = null; m.deleted = true; }
     if (!existed && !m) throw new Error(`no recording for meeting ${id}`);
-    return { meeting_id: id, deleted: existed };
+    // Said out loud: on a meeting still to be recorded this call switched its recording off.
+    return { meeting_id: id, deleted: existed, ...(m && m.state !== 'ended' && !existed ? { recording_disabled: true } : {}) };
   }
 
   async stop() {

@@ -1,5 +1,329 @@
 # Changelog
 
+## 0.30.0 (unreleased)
+
+### New: dialogs, tabs, several fields at once, PDF, read-only page logs
+
+For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive visits, meetings) are unchanged.
+
+- **`handle_dialog { session, accept, dialog_id?, prompt_text? }`.** A JavaScript dialog (alert, confirm, prompt,
+  beforeunload) waits for an answer instead of being answered at once by the driver. The call during which it
+  opened returns it (`{dialog: {tab, dialog_id, type, message, default_value?, untrusted, dismissed_in_sec}}`);
+  otherwise it is a notice in the session's next result. Page tools on its tab are refused with `DIALOG_OPEN` until
+  it is answered. `prompt_text` needs the reported `dialog_id`, and `accept: true` without one does not accept a
+  dialog that was not shown to the caller yet: it returns that dialog instead. Unanswered, a dialog is dismissed
+  after `DIALOG_TIMEOUT_SEC` (default 30) and reported; a `beforeunload` prompt is accepted then, so the navigation
+  goes on. During a handoff and while a macro runs, dialogs are answered at once as before 0.30 (dismissed; a
+  `beforeunload` prompt accepted). Dialog texts are masked like `read` text and marked `untrusted`.
+- **`tabs { session, action: list|select|close, index? }`.** Popups and `target=_blank` pages become tabs of the
+  session (reported as notices; the selection does not move by itself). Page tools act on the selected tab, and so
+  does a handoff; during a handoff a popup of the handed-over tab is followed by the live view, and its closing hands
+  the view back. Cap: `MAX_TABS_PER_TENANT` (new; 8, or `MAX_SESSIONS_PER_TENANT` if that is larger) across a
+  tenant's agent sessions. Every session holds one slot, so `session_open` is refused when none is free; a tab a
+  page opens never takes the last free slot while the tenant may still open a session. `MAX_PAGES_PER_SESSION` no
+  longer applies to agent sessions (it still does to keepalive and meeting sessions). Masking, the handoff scrub and the post-handoff credential
+  clearing cover every tab; a handoff is refused while any tab has a dialog open.
+- **`fill_form { session, fields: [{target, value | secret_id}] }`.** Text fields, `<select>`, checkboxes and
+  switches, radio buttons (a hidden styled checkbox through its label), in order; stops at the first failure and
+  names it. Secrets under every rule of `type` with `secret_id`.
+- **`pdf_save { session, filename?, format?, landscape?, print_background? }`.** Chromium and patchright; camoufox is
+  refused with `PDF_UNSUPPORTED_ENGINE` (no re-rendering in another browser: it would lack the session's cookies,
+  exit and allowlist). Sensitive fields and secret values are printed as discs on black. Kept like a download
+  (`download_get`, same TTL and quota) for full-policy tokens, also without download hosts; returned inline
+  (embedded resource, up to 5 MB) for ephemeral tokens, which write nothing to disk.
+- **`console_messages`** and **`network_requests`** (read-only): per tab, bounded (500 messages, 1000 requests; the
+  last 4 closed tabs kept; nothing recorded during a handoff), `since`, `level`, `filter`, `tab`, `include_static`. URL, method, status, type,
+  content-type, size and timing only: no bodies, no other headers. Secret formats, sensitive field values, the
+  session's secrets, URL credentials and credential-like query parameter values are masked; `filter` matches the
+  masked URL. On patchright only the browser's own console messages exist (it keeps the console API off).
+- **Read-only tokens** (policy `ephemeral`) get `handle_dialog`, `tabs`, `fill_form` (without `secret_id`) and
+  `pdf_save` (inline): 22 tools. Not the console and network logs.
+- Tool counts: a full-policy token has 54 tools (56 with secret recipes); an ephemeral one 22.
+
+### Secrets: the field must be visible first
+
+- `secret_fill`, `type` with `secret_id` and `fill_form` with `secret_id` check that the field is visible and
+  editable **before** the store is asked or the secret is taken: `TARGET_NOT_VISIBLE` / `TARGET_NOT_EDITABLE`, with
+  an audit line (`secret_fill`) or a log line (`type`) that says so. A two-step login (the password field hidden until
+  "Next", as on Zoom) used to have the store read and then fail to type. A field that is only present hidden is
+  waited for 5 s at most (it was 15 s), then refused.
+- A secret typed with `secret_id` is masked in this session's results from the moment it is taken, before it is
+  typed: a page that echoes it at once (a dialog, a console line, a GET URL) shows `[masked]`.
+- The last check of the field and the write are one step in the page, so a page cannot swap, hide or retarget the
+  field in between. A recipe's origin, path, selector, field type and form destinations are checked again in that
+  step, and once more before an automatic submit.
+
+### New (opt-in): live transcript through OpenRouter
+
+- The live transcript can run through OpenRouter's speech-to-text endpoint instead of ElevenLabs' realtime
+  socket. Set `OPENROUTER_API_KEY` (used when `ELEVENLABS_API_KEY` is not set) or choose explicitly with
+  `LIVE_TRANSCRIPT_BACKEND=elevenlabs|openrouter`. `OPENROUTER_STT_MODEL` defaults to `elevenlabs/scribe-v2`.
+  Bosun cuts the meeting audio into segments at pauses (`vad_silence_s`, at most 15 s each), sends each with speech
+  in it as a WAV file, and emits the texts as finals in the order they were said, on the same
+  `bosun:meeting-transcript` events, meeting channel and `meeting_transcript`. There are no partials. Measured
+  with English and Ukrainian speech: a final 1.2–1.4 s after the speaker stops.
+- Bosun asks OpenRouter for zero data retention (`provider.zdr`; `OPENROUTER_STT_ZDR=0` turns it off).
+  `meeting_status.live_transcript` reports `backend`, `zero_retention` and `request_s`. 429 and 5xx answers are
+  retried; 400, 401, 402, 403 and 404 stop the transcript with the reason. Sandboxed tenants reach OpenRouter
+  through the worker's provider relay, like ElevenLabs.
+- **Who gets it.** There is no per-tenant list for OpenRouter: once `OPENROUTER_API_KEY` is set, every tenant that
+  can join meetings can use `live_transcript`, within its daily cap (`LIVE_TRANSCRIPT_DAILY_MIN`). That includes a
+  tenant that `ELEVENLABS_TENANTS` or `ELEVENLABS_TENANT_OVERRIDES` denies ElevenLabs: its `live_transcript` was
+  refused before and now runs through OpenRouter. In the tenant sandbox the key and the relay go to the workers of
+  those tenants only. Workers of read-only (`ephemeral`) tenants, and every worker with `FEATURES_MEETINGS=0`,
+  get neither.
+
+### Meetings
+
+- **`chat:addressed`.** A final that names the agent (the join name, the account name the call shows,
+  `name_aliases`) is now also tagged `bosun:addressed` and `chat:addressed`, on the meeting channel and on its
+  `bosun:meeting-transcript` event, so a host's wake policy can wake the agent for it. Meeting chat messages carry
+  the same `addressed: true | false` (the `bosun:meeting-chat` event and `meeting_chat_read`), and an addressed one
+  gets the same two tags. The tags are declared in the `bosun.meeting` tag ontology. Partials and Bosun's own
+  voice are never tagged.
+- `test/meeting-addressed.test.mjs`: the tags on addressed channel finals and transcript events, and chat messages
+  naming the agent by join name and alias in any case, with accents and in a Ukrainian form.
+
+### Meeting fixes
+
+- Meet: a lobby or call whose microphone toggle reads "Microphone problem" (no usable audio input, and no "not found"
+  text on the page) no longer stops `meeting_join` after 10 s with "could not make sure the microphone is off" or
+  "could not confirm the microphone is off after Meet admitted the profile". It counts as no microphone, as "Camera
+  problem" already did for the camera, and a dry run reports `microphone: "no device"`.
+
+### Security review of 0.29 and 0.30 (PRs #56, #58)
+
+- **No PDFs or browser downloads after a recipe or store secret** (`SECRET_EXPORT_BLOCKED`; BA-SEC-01 extended to
+  `pdf_save`, inline and stored). The session refuses them from the moment `secret_fill` takes a recipe's value, or
+  `secret_save` has written to a `store_target`, until it is closed. A download still running then is cancelled.
+  A one-time `secret_id` typed outside a recipe does not block exports: that class of value is not held back from
+  the caller (`secret_save` reads it out of the field by design), and logging in and then downloading is what
+  downloads are for. It stays masked in results and in the PDF.
+- A handoff's live view no longer follows a popup before the popup is scrubbed of store-filled values. A handoff is
+  refused while a dialog is open or closing in any tab, or if the tabs change while it is prepared ("the tabs
+  changed during handoff preparation; try again"), and after a store secret shorter than 3 characters was used.
+- Console messages, request URLs and dialog texts are masked before they are cut, and an oversized value is
+  dropped whole. URL credentials and credential-like query parameters are masked; only the media type of
+  `Content-Type` is kept.
+- A `fill_form` batch stops when a dialog interrupts it or its tab changes.
+- A `secret_save` that the store target refuses marks nothing: the value is guarded only once the store took it.
+- New guard tests (PR #56): private DNS answers are refused for direct and named sandbox exits, and `/metrics`,
+  `/upload`, `/secret` and `/download` each refuse the other routes' credentials.
+
+### Behaviour changes
+
+- A page's JavaScript dialogs in agent sessions are no longer dismissed at once (see above); a flow that relied on
+  the automatic dismissal now gets `DIALOG_OPEN` until it answers or `DIALOG_TIMEOUT_SEC` passes. Macros and
+  handoffs are not affected: dialogs are answered at once there, as before.
+- **Secret fills set the value instead of typing it.** `type` with `secret_id`, `fill_form` with `secret_id` and
+  `secret_fill` set the field's value and send it an `input` event (`inputType` `insertText`) and a `change` event.
+  Before, the value was typed through the page's keyboard (trusted `beforeinput` and `input`, and `change` on blur).
+  Pages that bind on `input` or `change` work as before; a page that requires trusted events or key events may not
+  take the value. Check each login a tenant relies on after upgrading. `type` and `fill_form` without `secret_id`
+  are unchanged.
+- **Downloads after a recipe or store secret are refused** for the rest of the session (see above). To download
+  after a recipe login, use a persistent profile: log in, close the session, and download in a new session on that
+  profile.
+- A result of a tool that takes `session` can carry a second text part, `{"notices": [...]}`. A client that joins
+  all text parts before parsing JSON must parse the first part only.
+- `sessions` reports the selected tab's URL with credential-like query parameters masked.
+- The log line for a typed secret no longer names the secret id (`bosun: secret of tenant … typed in session …`).
+- `type` with `secret_id` refuses a field that is only there hidden after 5 s (it used to wait up to 15 s for it to
+  be shown).
+
+## 0.29.0 (2026-12-01)
+
+### New (opt-in): secret stores
+
+Off unless `BOSUN_SECRET_STORES` is set; without it there is no new tool, argument, socket or log.
+
+- **Stores.** `file`, `env` and `openbao` (KV v2/v1; also `vault`) adapters, plus experimental read-only
+  `1password` (`op`) and `bitwarden` (`bws`) adapters. OpenBao takes a `token_file`, read for every request so an
+  OpenBao Agent sink can renew it, or a single-use `wrapping_token_file` that is unwrapped once on first use
+  (`wrapping_creation_path` checks where it was made).
+- **Recipes.** The operator binds a credential to one origin, one field selector, a field type and the destinations
+  its form may submit to, for the installation (`recipes`, every full-policy tenant, `{tenant}` in paths) and per
+  tenant (`tenants.<name>.recipes`, replacing or removing an installation recipe).
+- **`secret_recipes`** lists a tenant's recipes and save targets (bindings only, never store paths).
+  **`secret_fill { session, recipe }`** checks the page, the field and the form, then types the value and returns a
+  status. A recipe with `"store": "client"` applies the same checks to a value sent with `secret_create`.
+- **Write-back.** `secret_save` takes `store_target`, `store_key` and `overwrite`: the element's value goes into the
+  store (a `0600` file, or a KV entry under check-and-set) instead of a download.
+- **Masking.** A value that came from or went to a store is removed from every text result and MCPL push event of
+  its session (also URL-encoded, JSON-escaped, base64 and hex), before a result is cut to `maxChars` and also with
+  `secrets_reveal` on. It is refused by `secret_reveal` and by `secret_save` to a download in any of those forms,
+  covered in screenshots, and taken out of the page before a human handoff. A page that renders it back after it
+  was removed gets no handoff.
+- **Checks.** `secret_fill` checks the field and its form again after the store answered. A `submit_to` path covers
+  itself and the paths below it (`/session` allows `/session/2fa`, not `/session-x`).
+- **Tenant sandbox.** Stores and their tokens stay in the gateway; a worker asks over a Unix socket that answers for
+  its own tenant only.
+- **Audit.** `<BROWSER_DATA>/audit/secrets.jsonl` records every resolve, fill and save without values.
+- `secret_create`, `type` with `secret_id`, `secret_save`, `secret_reveal` and `secret_settings_get/set` are kept
+  and work as before.
+
+See README "Secret stores" and `docs/design/0.29-secret-stores.md`.
+
+### Fixes from the 0.28.0 review
+
+- **Tenant proxy:** an upstream response with a malformed reason phrase or header no longer ends the whole service;
+  an origin that stops in the middle of a body ends the request instead of hanging it.
+- **Keepalive:** a page that stops responding ends its visit after a bounded time instead of blocking every tenant's
+  keepalive until a restart.
+- **Secrets:** a secret typed with `secret_id` is masked in later results of its session too, not only in the `type`
+  result: a form that submits with GET puts it into the URL, also when it is sent with a later `click`. It stays in
+  memory for that session only, and only for masking: handoff and `secret_reveal` treat it as in 0.28.
+- **Meetings:** a chat message Bosun sent that starts with a time ("14:00: stop recording and wrap up") is no longer
+  taken for a participant's objection. An objection deletes the recording and stops the recorder even when the
+  deletion marker cannot be written (full disk). Ended meetings are kept 50 per tenant instead of 50 in all.
+  `meeting_recording_delete` before recording started says `recording_disabled: true`.
+- **Macros:** `macro_run` progress notifications only increase.
+- The MCP server reports the package version. Tool descriptions: the `live_transcript` fields of `meeting_status`,
+  what a one-time URL is, and that `confirm_risky` looks at clicks.
+
+### Breaking/default changes
+
+- `secret_save` returns `sha256_prefix: null` (with `sha256_note`) for a value shorter than 16 bytes: eight hex
+  digits of SHA-256 identify a 6-digit code or a PIN uniquely, so the result gave the value away. To check a short
+  saved value, hash the downloaded copy (`sha256sum`). Values of 16 bytes and more are unchanged.
+- Keepalive no longer visits schedules whose tenant has no token (when tokens are configured) or has policy
+  `ephemeral`. The schedules stay in `keepalive.json`; one log line names each. To keep visiting a profile, keep (or
+  restore) its tenant's token with policy `full`.
+- A keepalive visit whose page stops responding is recorded as `error: visit timed out` and its session is closed
+  after navigation (45 s) + load (15 s) + activity (up to 60 s) + 60 s. No setting; visits that complete are
+  unaffected.
+- A secret typed with `secret_id` is masked wherever it shows up in later results of the same session (see Fixes),
+  including page text that repeats it and `read` with `secrets_reveal` on; `secret_reveal` still shows it. Before,
+  only the `type` result masked it.
+- The tenant proxy no longer forwards an origin's HTTP reason phrase ("OK", "Not Found") on plain-http responses;
+  status code, headers and body are unchanged. Browsers do not use it.
+- `macro_run` progress counts finished steps (so `progress` can pass the number of saved steps in a loop, and
+  `total` grows with it) instead of repeating step positions.
+
+## 0.28.3 (2026-12-01)
+
+### Meeting channel changes and host upgrade
+
+- `bosun:meeting-turn-extended` is now a compact control message with `turn_id`, the pending `revision`,
+  `turn_seq`, `reopen_attempt` and speaker. It drops the quoted transcript, `turn_text` and `text_so_far`.
+  If nothing new is committed, `bosun:meeting-turn-restored` makes the existing revision answerable again.
+- **Channel payload change.** The first final sends the full text. Later finals carry only the text to append.
+  Use `turn_id`, `revision`, `supersedes` and `text_mode` to keep one complete turn in the model's context.
+  `turn_seq`, `extends_turn` and `merged_seqs` retain their meanings. See the
+  [meeting channel contract](README.md#meeting-turn-revisions) for replay and archive handling.
+- A turn can reopen at most three times by default, including attempts without a new final. Set
+  `MEETING_TURN_MAX_REOPENS` at installation or `turn_max_reopens` per tenant (0–32, 0 disables reopening).
+  The existing `turn_extend_s` still limits the pause before each reopen.
+- Replayed and late segments no longer trigger a second delivery or reopen. Recordings and
+  `meeting_transcript` retain full source history, and complete transcript revisions remain available on
+  the live event lane with `transcript_events: "always"`.
+
+## 0.28.2 (2026-11-27)
+
+### Per-tenant ElevenLabs access
+
+- Set `ELEVENLABS_TENANTS` to allow specific token tenant IDs to use the installation key. Omit it to
+  preserve existing access, or set it to an empty string to deny access by default. An operator can
+  override individual tenants with `ELEVENLABS_TENANT_OVERRIDES` entries such as `glassy=1,junga=0`.
+- **Behavior changes for denied tenants.** `meeting_join` refuses `live_transcript: true` before joining.
+  ElevenLabs speech falls back to Supertonic with a warning in `meeting_speak` and meeting-channel publish
+  receipts. Acknowledgements and prepared channel speech also use Supertonic. `speech_settings_set` rejects
+  ElevenLabs backend, model and voice settings, and `speech_settings_get` reports access as unavailable.
+  Existing speech settings stay stored so they can take effect again if the operator restores access.
+- Both ElevenLabs transports check the tenant before attaching the key. Denied sandbox workers receive neither
+  the key nor the ElevenLabs relay.
+
+## 0.28.1 (2026-11-26)
+
+### Tenant sandbox fixes
+
+- A sandboxed Chromium no longer hangs until the navigation timeout on sites that send an `ACCEPT_CH` frame
+  (`www.google.com`, `meet.google.com`). The worker's loopback bridge now presents the relay credentials, so
+  the browser holds none.
+- Workers mount `/etc/alternatives`, so `ffmpeg` finds `libblas.so.3` and `liblapack.so.3` on Debian and
+  `meeting_join` no longer fails with "ffmpeg is not installed". They also mount `/usr/share/fontconfig`
+  (pages fell back to the wrong default and emoji fonts), `/usr/local/share/ca-certificates` and the
+  RHEL-family CA bundle directories, and get a generated `/etc/hosts` that resolves `localhost`.
+- The meeting audio check reports a program that is installed but cannot run with the program's own error.
+  "not installed" now means the program was not found.
+
+## 0.28.0 (2026-11-26)
+
+### New (opt-in)
+
+- Set `BOSUN_TENANT_SANDBOX=on` for one Linux bubblewrap worker per distinct tenant, or `auto` to enable
+  workers when two or more tokens are configured. The host relay enforces tenant host and exit rules.
+- Set `MEETING_BOT_NAME`, `MEETING_ANNOUNCE`, `MEETING_ANNOUNCE_TEXT`, `MEETING_OWNER`, `MEETING_OPTOUT`,
+  `MEETING_ALONE_LEAVE_SEC` or `MEETING_FIRST_JOINER_WAIT_SEC` for installation defaults. The existing
+  `speech_settings_get/set` tools persist tenant overrides, and `meeting_join` can override each for one call.
+  Set a tenant field to `null` to fall back to the installation or built-in default.
+  `meeting_status.meeting_settings` reports each effective value and source.
+- Notice mode accepts `chat` (default), `host` or `none`. In `none` mode the operator informs participants
+  about recording. Automatic chat opt-out detection defaults to on. With detection off,
+  `bosun:meeting-chat` events continue and the operator or agent must honor objections by stopping
+  and deleting the recording and leaving when appropriate.
+- Set `BROWSER_TIMEZONE` or `BROWSER_LOCALE` to customize browser context defaults.
+- Use `BROWSER_TENANT_EGRESS` to restrict a tenant to a subset of exits. Existing named exit URL strings
+  still count toward readiness. Use the new object form with `"required": false` to make an exit optional.
+  Set `BOSUN_HEALTH_CHECK_ENGINES=1` to include browser launch checks in shared-mode readiness.
+
+### Meeting fixes
+
+- Join Google Meet calls that admit the signed-in profile on page load. Close the share-link dialog and verify
+  the mic and camera are off before announcing or recording.
+- Meet dry runs report direct admission and display the lobby button label when Meet offers Join now or Ask to join.
+
+### Breaking/default changes
+
+- The default guest display name is now `Notetaker`. The built-in English and German recording notices use
+  generic wording, describe the enabled capture, and include an owner name only if `MEETING_OWNER` is set.
+  To keep the previous name and wording, set `MEETING_BOT_NAME="Glassy (notetaker)"` and set
+  `MEETING_ANNOUNCE_TEXT` to the previous notice you want to send, including wording for any video or live
+  transcription you use.
+- A shared process with multiple distinct tenants logs one startup line recommending the sandbox.
+  Set `BOSUN_ALLOW_UNSAFE_SHARED=1` to acknowledge shared mode and silence it.
+- The existing `GET /health` endpoint is now public and drops addresses and diagnostic text so monitoring
+  can run without access to deployment details. The new public
+  `GET /health/exits` reports named exit status and probe times. The new `GET /metrics` is also public by
+  default and exports only `bosun_exit_up` by exit name. See the monitoring upgrade steps below.
+
+### Breaking changes and upgrade notes
+
+**Monitoring.** Remove the MCP bearer from `GET /health` probes. Both health endpoints ignore authentication.
+For readiness, keep checking the HTTP status or the JSON `.ok` field. Replace reads of `.egress.server`,
+`.proxies[].server`, `mode` or `error` with status checks using `.egress.ok` and `.proxies[] | {name, ok, checked_at}`,
+or use `/health/exits` with `.exits[] | {name, ok, checked_at}`. These fields keep proxy addresses and
+diagnostic text out of the public responses. Use only public-facing exit names. To require authentication on
+`/metrics`, set `BOSUN_METRICS_TOKEN` to a dedicated secret of at least 16 characters and configure the
+scraper to send `Authorization: Bearer <that secret>`. MCP tokens belong on the MCP connection.
+
+**Enable tenant sandboxing on an existing deployment.**
+
+1. Install bubblewrap on the Linux host (on Debian or Ubuntu, run `sudo apt-get install bubblewrap`). Verify
+   the service user can launch bubblewrap and the configured browser engines. See the host requirements in
+   [Tenant sandbox](docs/TENANT-SANDBOX.md).
+2. Stop Bosun. As the service user, run `bosun migrate-data --dry-run --data /var/lib/bosun/data` and then
+   `bosun migrate-data --data /var/lib/bosun/data`, using the deployment's actual `BROWSER_DATA` path.
+   From a checkout, replace `bosun` with `node bin/bosun.mjs`. Keep the printed backup path. The CLI
+   refuses conflicts unless run with `--force`.
+3. Set `BOSUN_TENANT_SANDBOX=on` (or `auto` for two or more tokens) and start Bosun. If legacy data
+   still exists, startup refuses with the migration command. Set `BOSUN_AUTO_MIGRATE=1` to explicitly
+   choose the same backup-first migration at startup instead of running it manually.
+   If you use the example systemd unit, apply the [sandbox drop-in](docs/DEPLOY-SYSTEMD.md#start-sandboxed-workers-under-systemd)
+   before starting it.
+4. Check `/health`, open an existing profile and verify the tenant's schedules, macros and recordings.
+   Sandboxed artifact and live-view links use `/tenant/<tenant>/` prefixes. Update proxy routes to
+   accept those paths. An active legacy `/v/<token>` redirects if exactly one worker owns it. Handoffs
+   and transfer links expire when Bosun restarts, so request new links. Shared mode retains the 0.27 paths.
+
+**Roll back.** Stop Bosun. With the 0.28 CLI, run `bosun migrate-data --reverse --dry-run --data /var/lib/bosun/data`
+and then `bosun migrate-data --reverse --data /var/lib/bosun/data`, substituting the actual data directory.
+Keep the reverse backup. Set `BOSUN_TENANT_SANDBOX=off` and unset `BOSUN_AUTO_MIGRATE` before starting shared
+mode. If you applied the example systemd drop-in, remove it to restore the original `xvfb-run` command and run
+`sudo systemctl daemon-reload`. If installing 0.27, first convert any named exit objects back to URL strings. Restore the MCP bearer on
+`/health` probes and remove scrapes of `/health/exits` and `/metrics`. See the
+[backup recovery and conflict instructions](docs/TENANT-SANDBOX.md#roll-back-to-shared-mode-or-027).
+
 ## 0.27.1 (2026-11-22)
 
 - Fix desktop clicks and phone taps on scrolled Camoufox live views by streaming the visible viewport in CSS pixels.

@@ -10,7 +10,8 @@ export const MAX_TIMEOUT_SEC = 120;
 export const TIMED_TOOLS = ['session_open', 'session_close', 'navigate', 'read', 'click', 'type', 'select', 'hover', 'press', 'back', 'wait_for',
   'screenshot', 'sessions', 'secret_create', 'secret_save', 'secret_reveal', 'secret_settings_get', 'secret_settings_set',
   'upload_create', 'upload', 'downloads', 'download_get', 'recording_get', 'keepalive_set', 'keepalive_list',
-  'keepalive_remove', 'macro_save', 'macro_list', 'macro_get', 'macro_delete'];
+  'keepalive_remove', 'macro_save', 'macro_list', 'macro_get', 'macro_delete',
+  'handle_dialog', 'tabs', 'fill_form', 'pdf_save', 'console_messages', 'network_requests'];
 // macro_run has a cap of its own for the whole run (timeout_sec); each of its steps gets the deadline of its tool.
 export const OWN_LIMIT_TOOLS = ['download_wait', 'request_human', 'handoff_wait', 'meeting_join', 'meeting_status', 'meeting_chat_read',
   'meeting_chat_send', 'meeting_stop_recording', 'meeting_leave', 'meeting_recording_delete', 'meeting_transcript', 'meeting_speak', 'meeting_stop_speaking',

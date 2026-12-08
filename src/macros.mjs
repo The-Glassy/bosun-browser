@@ -135,7 +135,7 @@ export function checkMacro(input) {
   if (!MACRO_NAME_RE.test(name)) fail(`name must match ${MACRO_NAME_RE} (lowercase letters, digits, . _ -; up to 64)`);
   const description = String(input.description ?? '');
   if (description.length > 2000) fail('description is longer than 2000 characters');
-  const sites = Array.isArray(input.site) ? input.site : fail('site must be a list of hosts the macro may run on, e.g. ["web.plaud.ai", "*.plaud.ai"]');
+  const sites = Array.isArray(input.site) ? input.site : fail('site must be a list of hosts the macro may run on, e.g. ["app.example.org", "*.example.org"]');
   if (!sites.length || sites.length > MAX_SITES) fail(`site needs 1 to ${MAX_SITES} hosts`);
   const site = sites.map((h) => {
     let p;
@@ -345,7 +345,7 @@ export async function runMacro(m, { args, dryRun = false, maxMs = RUN_DEFAULT_SE
   const end = hardEnd - Math.min(REPORT_MS, Math.floor(maxMs / 3));
   const total = allSteps.length;
   const seenSteps = new Set();
-  let failure = null, executed = 0, textBytes = 0, imageBytes = 0;
+  let failure = null, executed = 0, reported = 0, textBytes = 0, imageBytes = 0;
   const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
   const retain = (value, image) => {
     const textSize = bytes(value), imageSize = image ? Buffer.byteLength(image) : 0;
@@ -444,7 +444,10 @@ export async function runMacro(m, { args, dryRun = false, maxMs = RUN_DEFAULT_SE
       if (failure) { rec.status = 'failed'; break; }
       rec.status = rec.error ? 'failed_optional' : 'ok';
       // Sent before the answer, in order; a client that doesn't read holds the run up to 5 s, not past its time.
-      if (ops.progress) await settleWithin(ops.progress(n, total, `${n}/${total} ${tool} ${rec.status}`), Math.min(5000, hardEnd - Date.now()), signal);
+      // progress only ever grows (MCP requires it): one more with every step that finished, a loop or a branch
+      // after its own steps; in a loop that passes the number of steps saved, and the total grows with it.
+      reported++;
+      if (ops.progress) await settleWithin(ops.progress(reported, Math.max(total, reported), `${n}/${total} ${tool} ${rec.status}`), Math.min(5000, hardEnd - Date.now()), signal);
     }
   };
   await execute(m.steps);

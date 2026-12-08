@@ -29,6 +29,8 @@ For agents: [skills/bosun-browser/SKILL.md](skills/bosun-browser/SKILL.md) is a 
   `secret_settings_get` / `secret_settings_set`, `upload_create` / `upload` (unless `FEATURES_UPLOADS=0`),
   `download_wait` / `downloads` (tenants with download hosts), `download_get` (browser downloads and saved secrets),
   `macro_save` / `macro_list` / `macro_get` / `macro_delete` / `macro_run`,
+  `handle_dialog`, `tabs`, `fill_form`, `pdf_save`, `console_messages` / `network_requests` (0.30, see
+  [Tabs, dialogs, forms, PDF and page logs](#tabs-dialogs-forms-pdf-and-page-logs-030)),
   and (unless `FEATURES_MEETINGS=0`) `meeting_join` /
   `meeting_status` / `meeting_chat_read` / `meeting_chat_send` / `meeting_stop_recording` /
   `meeting_leave` / `meeting_recording_delete` / `recording_get`.
@@ -37,7 +39,8 @@ For agents: [skills/bosun-browser/SKILL.md](skills/bosun-browser/SKILL.md) is a 
   "43 neue Nachrichten" counter) and push `bosun:watch-changed` when it goes up. See
   [Keeping logins alive](#keeping-logins-alive) and [Watching a value](#watching-a-value).
 - **Meetings (PoC):** joins a Google Meet (as a guest or signed in) or a Zoom meeting (signed in, in Zoom's web
-  client) as a notetaker, announces itself in the chat, records the audio to a file and leaves; a "please don't record" in the chat stops and deletes the recording. The agent fetches the file with
+  client) as a notetaker, can post a recording notice, records the audio to a file and leaves. A "please don't record"
+  in the chat stops and deletes the recording. The agent fetches the file with
   `recording_get` and transcribes it with any tool, or takes part with a live transcript and speech. See [Meetings (PoC)](#meetings-poc).
 - **File uploads** into pages: the agent sends the file with one `curl -T` to a one-time URL on the MCP port
   (streamed to disk, up to 300 MB), then `upload` puts it into a file input, answers the file chooser a button
@@ -78,10 +81,10 @@ npm run test:engines  # the same suite once per installed engine
 # stdio (an MCP client spawns it)
 xvfb-run -a node src/server.mjs
 
-# WebSocket service + live view, reachable over a VPN interface (here 100.64.0.10; for a systemd service with
+# WebSocket service + live view, reachable over a VPN interface (replace 192.0.2.10 with its address; for a systemd service with
 # both listeners on loopback behind a private-network proxy see docs/DEPLOY-SYSTEMD.md)
-WS_HOST=100.64.0.10 WS_PORT=7360 BROWSER_TOKEN=<32+ random chars> \
-LIVE_HOST=100.64.0.10 LIVE_PORT=7350 LIVE_BASE_URL=http://100.64.0.10:7350 \
+WS_HOST=192.0.2.10 WS_PORT=7360 BROWSER_TOKEN=<32+ random chars> \
+LIVE_HOST=192.0.2.10 LIVE_PORT=7350 LIVE_BASE_URL=http://192.0.2.10:7350 \
   xvfb-run -a -s "-screen 0 1366x900x24" node src/server.mjs
 ```
 
@@ -92,17 +95,28 @@ The two listeners are separate: `WS_HOST`/`WS_PORT` carry MCP (token-protected),
 human's live view (protected by the handoff link). Both default to `127.0.0.1`; bind them to a VPN/mesh address or
 put a TLS reverse proxy in front, and set `LIVE_BASE_URL` to the address the human's phone uses.
 
+Bosun defaults to the shared process and data layout used in 0.27. To run a separate Linux bubblewrap worker
+per tenant, set `BOSUN_TENANT_SANDBOX=on` or set it to `auto` with two or more configured tokens. Install
+bubblewrap and the configured browser engines before starting. See [Tenant sandbox](docs/TENANT-SANDBOX.md)
+for host requirements, egress, and the `bosun migrate-data` command.
+
 ### Environment
 
 | variable | default | |
 |---|---|---|
 | `BROWSER_TOKEN` | – | token for tenant `default` (16+ chars) |
 | `BROWSER_TOKENS` | – | more tenants: `alice:<token>,bob:<token>` |
+| `BOSUN_TENANT_SANDBOX` | `off` | `off` uses the shared process. `on` always runs sandboxed workers. `auto` enables them with two or more configured tokens |
+| `BOSUN_ALLOW_UNSAFE_SHARED` | `0` | `1` acknowledges shared mode and silences the startup warning for multiple distinct tenants |
+| `BOSUN_AUTO_MIGRATE` | `0` | `1` runs the backup-first data migration at startup if sandboxing is enabled and legacy data is found |
+| `BOSUN_METRICS_TOKEN` | – | optional dedicated bearer for `/metrics` (16+ characters). Unset makes metrics public |
+| `BOSUN_HEALTH_CHECK_ENGINES` | `0` | `1` adds browser launch checks to shared-mode readiness. Sandboxed readiness always checks enabled engines |
 | `BROWSER_TOKEN_POLICIES` | – (all `full`) | per-tenant policy: `swarm=ephemeral` (see [Read-only tokens for subagents](#read-only-tokens-for-subagents)) |
-| `BROWSER_MACRO_SOURCE` | – | `swarm=me`: the read-only tenant `swarm` lists, gets and runs the macros of tenant `me` (see [Macros](#macros)) |
+| `BROWSER_MACRO_SOURCE` | – | `swarm=me`: the read-only tenant `swarm` lists, gets and runs the macros of tenant `me` in shared mode (see [Macros](#macros)) |
 | `BROWSER_EPHEMERAL_MAX_SESSIONS` | 2 | session cap of each `ephemeral` tenant (at most `MAX_SESSIONS_PER_TENANT`) |
 | `BROWSER_EGRESS_PROXY` | – (direct) | default browser exit: `http://[user:pass@]host:port` or unauthenticated `socks5://host:port`; see [Egress](#egress) |
-| `BROWSER_EGRESS_PROXIES` | – | JSON map of named exits for `session_open.egress`, e.g. `{"home":"http://exit:3128"}` |
+| `BROWSER_EGRESS_PROXIES` | – | JSON map of named exits for `session_open.egress`. Entries can be URLs or objects with `url` and optional `required` |
+| `BROWSER_TENANT_EGRESS` | all configured exits | optional per-tenant exit list, e.g. `alice=default,direct;bob=default,office` |
 | `BROWSER_TENANT_ALLOW` | – (unrestricted) | per-tenant host allowlist, enforced by a per-tenant forward proxy: `ops=*.example.org,127.0.0.1:4848; swarm=*.example.org` (see [Per-tenant host allowlist](#per-tenant-host-allowlist)) |
 | `FEATURES_MEETINGS` | `1` | `0` = the meeting tools are not listed and their handlers not wired |
 | `FEATURES_UPLOADS` | `1` | `0` = no upload tools and no PUT endpoint |
@@ -112,11 +126,12 @@ put a TLS reverse proxy in front, and set `LIVE_BASE_URL` to the address the hum
 | `UPLOAD_BASE_URL` | – (the `Host` the client connected with, `http://`) | where tenants reach the MCP port, for the PUT URL; set it behind TLS or another name |
 | `FEATURES_ENGINES` | all three | engines a session may ask for, comma list (e.g. `chromium`); `ENGINE` is always included |
 | `CHROMIUM_SANDBOX` | `1` | `0` = run Chromium without its own sandbox (logged at every start); see [Chromium sandbox](#chromium-sandbox) |
-| `BROWSER_TENANT_DOWNLOAD_ALLOW` | – (no downloads) | `glassy=web.plaud.ai,*.plaud.ai; ops=*`: which tenants keep downloads, and from which hosts (see [Downloading files](#downloading-files)) |
+| `BROWSER_TENANT_DOWNLOAD_ALLOW` | – (no downloads) | `alice=app.example.org,*.example.org; ops=*`: which tenants keep downloads, and from which hosts (see [Downloading files](#downloading-files)) |
 | `DOWNLOAD_MAX_BYTES` | 314572800 (300 MB) | largest file a download may be; past it the browser cancels it mid-stream |
 | `DOWNLOAD_TENANT_QUOTA_BYTES` | 1073741824 (1 GB) | downloaded bytes one tenant may hold at a time, running and kept (at least `DOWNLOAD_MAX_BYTES`) |
 | `DOWNLOAD_TTL_SEC` / `DOWNLOAD_URL_TTL_SEC` | 3600 / 900 | a download not fetched is deleted this long after it finished; a GET URL is valid this long |
 | `SECRETS_REVEAL` | `0` | fallback for `secrets_reveal`; an explicit tenant setting takes precedence (see [Secrets](#secrets)) |
+| `BOSUN_SECRET_STORES` | – | JSON, or the path of a JSON file: secret stores, recipes and save targets, for the installation and per tenant (see [Secret stores](#secret-stores-029-opt-in)). Unset: none of it exists |
 | `DOWNLOADS` | `0` | before 0.11 the service-wide switch; `0` is still accepted, `1` stops the service with a hint (use `BROWSER_TENANT_DOWNLOAD_ALLOW`, `*` for any host) |
 | `WS_HOST` / `WS_PORT` | `127.0.0.1` / – | WebSocket MCP listener (stdio when `WS_PORT` is unset) |
 | `WS_ALLOWED_ORIGINS` | – | comma list of browser Origins allowed to connect (non-browser clients send none) |
@@ -125,30 +140,47 @@ put a TLS reverse proxy in front, and set `LIVE_BASE_URL` to the address the hum
 | `MAX_INFLIGHT` | 8 | concurrent tool calls per connection |
 | `TOOL_TIMEOUT_SEC` | 60 | deadline of one tool call, 1 to 120 s (see [Per-call deadline](#per-call-deadline)) |
 | `TOOL_TIMEOUTS` | – | per tool, overriding `TOOL_TIMEOUT_SEC`: `read=90,upload=120` |
-| `LIVE_HOST` / `LIVE_PORT` / `LIVE_BASE_URL` | `127.0.0.1` / – / derived | live view listener and the URL put in links |
+| `LIVE_HOST` / `LIVE_PORT` / `LIVE_BASE_URL` | `127.0.0.1` / – / derived | live view listener and the URL put in links. In shared mode the page opens its WebSocket at the root path `/ws/<token>` of that host, also when `LIVE_BASE_URL` has a path: a reverse proxy that mounts the live view under a prefix has to route `/ws/` as well |
 | `HANDOFF_TTL_SEC` | 900 | handoff link lifetime |
-| `BROWSER_DATA` | `./data` | profiles (`profiles/<tenant>/<name>`) and saved screenshots |
+| `BROWSER_DATA` | `./data` | data root. With the sandbox enabled, each worker uses `tenants/<tenant>/` inside it |
 | `HEADLESS` | – | `1` = headless browser (more detectable; use for tests) |
 | `ENGINE` | `chromium` | default engine: `chromium`, `patchright`, `camoufox` (must be installed, or startup fails) |
 | `CAMOUFOX_OS` | host OS | OS of the Camoufox fingerprint: `macos`, `windows`, `linux` |
-| `MAX_SESSIONS` | 3 | sessions across all tenants |
+| `MAX_SESSIONS` | 3 | sessions per worker, or across all tenants in shared mode |
 | `MAX_SESSIONS_PER_TENANT` | `MAX_SESSIONS` | |
 | `IDLE_TIMEOUT_SEC` | 900 | close sessions unused this long (`0` = never; a session in handoff is never idle) |
-| `MAX_PAGES_PER_SESSION` | 5 | popups beyond this are closed |
+| `MAX_PAGES_PER_SESSION` | 5 | popups beyond this are closed (sessions Bosun opens itself: keepalive visits, meetings) |
+| `MAX_TABS_PER_TENANT` | 8, or `MAX_SESSIONS_PER_TENANT` if that is larger | tabs the sessions a tenant opened with `session_open` may have together (every session counts at least one, so a value below the session cap limits the sessions); a tab a page opens beyond it is closed at once, and such tabs never take the last free slot while the tenant may still open a session |
+| `DIALOG_TIMEOUT_SEC` | 30 | how long a JavaScript dialog waits for `handle_dialog` before it is dismissed (a `beforeunload` prompt: accepted) (1–600) |
 | `SESSION_COOKIES_MAX_AGE_DAYS` | `30` | maximum age of a saved session-cookie snapshot (1–3650 days); older files are deleted on open |
 | `KEEPALIVE` | `1` | `0` = don't run scheduled keepalive visits (schedules are kept) |
-| `TZ` | `Europe/Vienna` | IANA time zone for keepalive `quiet_hours` |
+| `TZ` | `Europe/Vienna` | time zone for keepalive quiet hours and transcript quotas |
+| `BROWSER_TIMEZONE` / `BROWSER_LOCALE` | `Europe/Vienna` / `de-AT` | default browser context time zone and language tag. Session overrides take precedence |
 | `RECORDING_RETENTION_DAYS` | 30 | meeting recordings are deleted this many days after they were written |
-| `MEETING_VIDEO_LIMIT` | 1 | concurrent video slots per Bosun process, across tenants (including joins waiting for admission); `0` disables video |
+| `MEETING_VIDEO_LIMIT` | 1 | concurrent video slots per worker or shared process (including joins waiting for admission); `0` disables video |
 | `MEETING_VIDEO_MIN_FREE_GB` | 2 | minimum free disk in GiB for a video join and again before capture starts (whole number; `0` disables the floor) |
-| `MEETING_OWNER` | – | name in the meeting announcement ("Hi, I'm Glassy, `<owner>`'s AI notetaker"); unset: "an AI notetaker" |
-| `ELEVENLABS_API_KEY` | – | ElevenLabs key: the live meeting transcript (`meeting_join` `live_transcript`) and the `elevenlabs` voice of `meeting_speak`; unset: both refused. Kept in the service only (removed from its environment at start) |
+| `MEETING_BOT_NAME` | `Notetaker` | default guest display name. A signed-in account supplies its own name |
+| `MEETING_ANNOUNCE` | `chat` | default recording notice mode. Use `chat`, `host`, or `none`. The operator must inform participants when the notice is disabled |
+| `MEETING_ANNOUNCE_TEXT` | – | custom chat notice for meeting recording. Unset uses the built-in English and German notice |
+| `MEETING_OPTOUT` | `on` | automatic handling of recording objections in chat. Use `on` or `off`. When off, the operator or agent must honor objections |
+| `MEETING_OWNER` | – | name included in the built-in notice as the notetaker's owner |
+| `MEETING_ALONE_LEAVE_SEC` | `30` | seconds alone after everyone else has left (5–3600) |
+| `MEETING_FIRST_JOINER_WAIT_SEC` | `120` | seconds alone waiting for the first participant (5–3600) |
+| `MEETING_TURN_MAX_REOPENS` | `3` | maximum reopens of one live transcript turn (0–32, 0 disables reopening). Tenant override `turn_max_reopens` |
+| `ELEVENLABS_API_KEY` | – | ElevenLabs key: the live meeting transcript (`meeting_join` `live_transcript`) and the `elevenlabs` voice of `meeting_speak`; unset: the voice is refused, and the live transcript too unless `OPENROUTER_API_KEY` is set. Kept in the service only (removed from its environment at start) |
+| `ELEVENLABS_TENANTS` | unset (all tenants) | Comma-separated tenant IDs allowed to use the installation key. An explicitly empty value allows none by default. See [ElevenLabs access per tenant](#elevenlabs-access-per-tenant). |
+| `ELEVENLABS_TENANT_OVERRIDES` | unset | Operator-only tenant settings, e.g. `glassy=1,junga=0`. Each explicit `0` or `1` takes precedence over `ELEVENLABS_TENANTS` for that tenant. |
 | `ELEVENLABS_BASE_URL` | `https://api.elevenlabs.io` | another ElevenLabs API host (`https://*.elevenlabs.io`, e.g. `https://api.eu.residency.elevenlabs.io`); nothing else gets the key (http on loopback is accepted, for tests) |
 | `ELEVENLABS_VOICE` | `EXAVITQu4vr4xnSDxMaL` ("Sarah") | fallback ElevenLabs voice id for `meeting_speak` with `backend: "elevenlabs"` (a tenant's speech setting wins) |
+| `OPENROUTER_API_KEY` | – | OpenRouter key: the live meeting transcript through OpenRouter's speech-to-text endpoint instead of ElevenLabs' realtime socket (see *Live transcript through OpenRouter*). Kept in the service only (removed from its environment at start) |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai` | another OpenRouter host (`https://*.openrouter.ai`); nothing else gets the key (http on loopback is accepted, for tests) |
+| `OPENROUTER_STT_MODEL` | `elevenlabs/scribe-v2` | the OpenRouter speech-to-text model of the live transcript |
+| `OPENROUTER_STT_ZDR` | `1` | `0`: do not ask OpenRouter for zero data retention (`provider.zdr`); with it on, a model with no zero-retention endpoint stops the transcript (HTTP 404) |
+| `LIVE_TRANSCRIPT_BACKEND` | – | `elevenlabs` or `openrouter`: which one the live transcript uses (its key must be set); unset: ElevenLabs when `ELEVENLABS_API_KEY` is set, else OpenRouter when `OPENROUTER_API_KEY` is |
 | `ELEVENLABS_TTS_MODEL` | `eleven_v4_turbo` | fallback ElevenLabs text-to-speech model for `meeting_speak` (`[a-z0-9_]`, 3–60 characters), e.g. `eleven_flash_v2_5` |
 | `LIVE_TRANSCRIPT_DAILY_MIN` | 180 | minutes of live transcript per tenant and local day (`TZ`); at the cap the stream stops (`bosun:meeting-transcript-stopped`, `daily-cap`) |
 | `LIVE_TRANSCRIPT_VAD_SILENCE_S` | 0.5 | fallback for the pause (seconds, 0.2–3) that ends a live transcript segment (`vad_silence_s`) |
-| `TTS_URL` | – | the local text-to-speech service for `meeting_speak` (OpenAI-style `POST /v1/audio/speech`, WAV out; Supertonic), e.g. `http://10.78.0.11:5000`; unset: only uploaded audio or `backend: "elevenlabs"` |
+| `TTS_URL` | – | the local text-to-speech service for `meeting_speak` (OpenAI-style `POST /v1/audio/speech`, WAV out; Supertonic), e.g. `http://tts.example.org:5000`; unset: only uploaded audio or `backend: "elevenlabs"` |
 | `TTS_VOICE` | – (the service's own) | fallback Supertonic voice: `supertonic-F1`..`F5`, `supertonic-M1`..`M5` |
 | `TTS_DEFAULT_BACKEND` | `supertonic` | fallback `backend` of `meeting_speak` when none is passed: `supertonic` or `elevenlabs`; `elevenlabs` without `ELEVENLABS_API_KEY` falls back to `supertonic`, with a warning at start |
 | `MAX_DOM_NODES` | 60000 | `read` (a11y, whole page) refuses larger pages; pass `selector` |
@@ -162,7 +194,7 @@ All numbers are validated at startup; a bad value stops the service instead of s
 
 ### Egress
 
-Set `BROWSER_EGRESS_PROXY=http://[user:pass@]old-host:3128` to send browser traffic through an upstream exit.
+Set `BROWSER_EGRESS_PROXY=http://[user:pass@]egress.example.org:3128` to send browser traffic through an upstream exit.
 An empty value preserves direct behaviour. HTTP proxies (optional Basic authentication) and unauthenticated
 `socks5://host:port` proxies work with Chromium, patchright and camoufox. SOCKS5 credentials are refused at startup;
 [Playwright's proxy interface](https://playwright.dev/docs/api/class-browsertype#browser-type-launch-option-proxy)
@@ -177,20 +209,20 @@ through the exit. A refused, unreachable or unauthenticated exit never causes a 
 `egress proxy <scheme>://<host>:<port> failed ... no direct fallback`. Changing an exit requires a service restart
 and reopening sessions.
 
-A tenant with `BROWSER_TENANT_ALLOW` keeps its local allowlist proxy. That proxy still checks every destination,
-then forwards plain HTTP through the HTTP exit and uses CONNECT for HTTPS and WebSockets (SOCKS5 uses tunnels for
-all protocols). Destination hostnames reach the exit unchanged, so the exit resolves them. The allowlist proxy
-still performs a **local DNS preflight** and refuses a locally private address unless that address is explicitly
-allowed; an unresolvable name is refused too. Consequently the exit's DNS can differ from the preflight: hostname
-allowlists trust the exit's DNS and private-network policy. Use literal public IP entries when address pinning is
-required. DNS for the exit itself, and this allowlist preflight, remain local.
+In tenant sandbox mode, the host relay checks and resolves destinations for direct and named exits. It sends the
+checked IP to a named exit and preserves the original origin in the browser. In shared mode, a tenant's
+allowlist proxy locally checks DNS for private addresses before an upstream sends traffic to the original hostname.
+For shared mode with hostname allowlists, the upstream exit's DNS and private-network policy must also be trusted.
+See [Tenant sandbox](docs/TENANT-SANDBOX.md#egress).
 
 For profile-specific exits, configure a JSON map (at most 32 names):
 
 ```sh
-BROWSER_EGRESS_PROXY=http://old-host:3128
-BROWSER_EGRESS_PROXIES='{"home":"http://home-exit:3128","residential":"http://user:pass@provider:8000"}'
+BROWSER_EGRESS_PROXY=http://egress.example.org:3128
+BROWSER_EGRESS_PROXIES='{"home":"http://home-exit.example.org:3128","office":{"url":"http://office-exit.example.org:3128","required":false}}'
 ```
+
+Named exits count toward readiness by default. Set `required: false` in an exit's object to opt out.
 
 `session_open({profile: "shopping", egress: "home"})` selects that named exit. `egress: "default"` uses
 `BROWSER_EGRESS_PROXY` (direct if unset); `egress: "direct"` explicitly selects a direct exit. An existing host
@@ -212,12 +244,23 @@ Routing scope:
   deliberately keep their own networking. MCP, live view, upload/download/recording transfers to the caller and
   browser installation/update operations also keep their existing networking.
 
-WebSocket deployments expose `GET /health` on the MCP port, authenticated with the same Bearer token. It reports
-`egress` (the default exit) and `proxies` (named exits), with credential-free server URLs and `ok` flags. HTTP
-health checks use a bounded OPTIONS/authentication probe, SOCKS5 health checks negotiate a connection; neither
-contacts an arbitrary Internet target, so a successful probe does not guarantee a particular site is permitted.
-Any configured exit failing its probe makes health return 503; otherwise it returns 200. Without a Bearer token
-it returns 401. The status is also available to embedders as `manager.health()`; stdio has no HTTP listener.
+WebSocket deployments expose these endpoints on the MCP port:
+
+- `GET /health` is public. It returns 200 when the service is running and the default egress and all required
+  named exits pass their probes. Readiness also checks browser launches in sandboxed mode or with
+  `BOSUN_HEALTH_CHECK_ENGINES=1`. A readiness failure returns 503. The JSON contains `ok`, `egress`,
+  `proxies` and `engines`. Exit status has `ok` and `checked_at`, plus `name` for named exits. Engine entries
+  have `name` and include `ok` when launch checks are enabled.
+- `GET /health/exits` is public. It returns 200 with `{ "exits": [...] }` even when an exit is down. Each named
+  exit has `name`, `ok` and `checked_at` (UTC ISO 8601). With zero named exits, `exits` is empty.
+- `GET /metrics` is public by default and serves `bosun_exit_up{name="home"}` (1 for up, 0 for down). To require
+  a bearer, set `BOSUN_METRICS_TOKEN` and have the scraper send it as `Authorization: Bearer <token>`.
+
+Choose public-facing labels for named exits. These endpoints expose status, names and probe timestamps.
+Exit probes use bounded HTTP OPTIONS or SOCKS5 negotiation. Exit health and metrics can reuse the latest
+sample for up to 10 seconds. Readiness takes a fresh sample or joins a probe already in progress.
+Browser launch results are shared for up to a minute. Embedders can call `manager.health()` and
+`manager.exitHealth()`. Stdio has no HTTP listener.
 
 ### Session cookies in persistent profiles
 
@@ -333,6 +376,80 @@ the element did not become clickable within 15 s: it is disabled
 `read { selector }`, `wait_for { selector | text }`, a macro's `assert` and a keepalive's `logged_in_check` also go
 by the first visible match.
 
+## Tabs, dialogs, forms, PDF and page logs (0.30)
+
+Sessions opened with `session_open` follow their tabs, hold the page's JavaScript dialogs for the agent, and keep a
+read-only log of what their pages print to the console and request. Sessions Bosun opens for itself (keepalive
+visits, meetings) are unchanged: their popups beyond the cap are closed and dialogs are dismissed at once.
+
+**Notices.** What happens on the page between calls is reported in the next result of the session, as one more text
+part `{"notices": [...]}`: `tab_opened` (index, url, opened_by), `tab_closed` (and which tab is selected now, or why
+a tab was closed at once), `dialog_opened`, `dialog_dismissed` and `dialog_accepted` (with the reason).
+
+**Dialogs.** An `alert`, `confirm`, `prompt` or `beforeunload` dialog waits for `handle_dialog { session, accept,
+dialog_id?, prompt_text? }` (accept true = OK, false = Cancel; a prompt without `prompt_text` gets its default). A call during
+which the page opens one (a `click` on a button that asks "Are you sure?") answers with `{dialog: {tab, type, message,
+default_value?, dismissed_in_sec}, url, note}` instead of its usual result; what it started finishes once the dialog
+is answered (a step it has not reached yet is not done: its call is over). Page tools on that tab are refused with
+`DIALOG_OPEN` until then; `tabs`, `handle_dialog`, `sessions` and the logs still work. A handoff is refused while a
+dialog is open in any tab of the session. A dialog nobody answers within `DIALOG_TIMEOUT_SEC` (30 s) is dismissed and
+reported. A `beforeunload` prompt ("Leave this page?") is the exception: unanswered, it is accepted, so the
+navigation that raised it goes on, as it did before 0.30. During a human handoff dialogs are answered at once and
+unread (the live view does not show them, and they may echo what the person types): dismissed, and a `beforeunload`
+prompt accepted, so the person can leave the page. The same holds while a macro runs, whose steps cannot answer a
+dialog. Messages and defaults are masked like `read` text (the session's secrets and the page's sensitive field
+values as they were when the call started) and tagged `untrusted: true`. Supply the reported `dialog_id` when
+entering `prompt_text` to bind the answer to that exact dialog. `accept: true` without `dialog_id` answers the dialog
+you were shown; one that was not shown to you yet (it opened between calls) is returned instead of being accepted.
+
+**Tabs.** A page that opens a tab (popup, `target=_blank`) adds it to the session; the selection stays where it is.
+`tabs { session }` lists them (index, url, title, selected, opened_by, dialog); `tabs { action: "select", index }`
+makes every page tool (and a later handoff) act on that tab; `tabs { action: "close", index }` closes one (the last
+one goes with `session_close`). When the selected tab closes (the page calls `window.close()`), the tab that opened
+it is selected, else the newest. At most `MAX_TABS_PER_TENANT` (8) tabs across a token's sessions; more are closed as
+they open, with a notice. Opening a session reserves one of those tab slots, and a tab a page opens never takes the
+last free slot while the token may still open a session. Masking (read, screenshot, the handoff
+scrub of store-filled values, the clearing of credential fields after a handoff) covers every tab. While a human has
+the session, a popup the handed-over tab opens (a "Sign in with …" window) is selected and the live view moves to it;
+when it closes, the view goes back.
+
+**Forms.** `fill_form { session, fields: [{target, value | secret_id}] }` fills several fields in order: a text field
+as `type` fills it, a `<select>` by option label (or value), a checkbox or switch with `true`/`false`, a radio button
+with `true` (a styled checkbox whose input is hidden is clicked through its visible label). A password goes in as
+`secret_id` under every rule of `type` with `secret_id`. It stops at the first field that fails and says which one,
+what was filled before it and what was not tried. Submit with `click` afterwards.
+
+**PDF.** `pdf_save { session, filename?, format?, landscape?, print_background? }` prints the selected tab (print
+layout, A4 by default). Chromium engines only: `chromium` and `patchright`. A `camoufox` session is refused with
+`PDF_UNSUPPORTED_ENGINE`. There is no fallback that re-renders the page in another browser: that browser would have
+neither the session's cookies nor its exit and allowlist, so it would print a different page through a different
+route. Open the page in a chromium session instead. Sensitive fields and secret values are covered as in
+`screenshot`: their text is printed as discs on black (set through the CSSOM, so a page's Content-Security-Policy does
+not block it), so it is neither visible nor extractable from the PDF; a document title and link targets that hold
+one are masked too; the page's own styles, title and links are restored afterwards. Like screenshot masking, the mark
+errs on the safe side: a secret in the page's `<title>` covers the whole page.
+A session that used a secret recipe (`secret_fill`) or saved a value to a store target refuses PDFs and browser
+downloads for the rest of that session (`SECRET_EXPORT_BLOCKED`). This applies to every tab and to both inline and
+stored PDF outputs. A one-time secret typed with `secret_id` outside a recipe does not: it is masked in the PDF and
+in results as before, and the session keeps its downloads (log in, then download).
+A full-policy token gets the file like a download (`download_id`, `download_get`, the download TTL and quota,
+`DOWNLOAD_MAX_BYTES`), also without download hosts; an ephemeral token gets it in the result as an embedded
+`application/pdf` resource (up to 5 MB) and nothing is written to disk.
+
+**Console and network (read-only).** `console_messages { session, since?, level?, tab?, limit? }` returns console
+messages and uncaught page errors, `{seq, at, tab, level, text, source}`, oldest first; `level` error, warning, info
+(default: info and more severe) or debug. `network_requests { session, since?, filter?, tab?, include_static?, limit? }`
+returns `{seq, at, tab, method, url, type, state, status, content_type, size, ms, error}`; images, fonts, scripts and
+styles that loaded fine are left out unless `include_static`. `since` is the last `seq` you have. Each tab keeps the
+last 500 messages and 1000 requests (closed tabs too, the last 4 of them), each text or URL up to 4 KB. Nothing is
+recorded while a human has the session (handoff): the log notes how many entries it left out. There are **no bodies and no headers**
+except the media type from Content-Type. The page and its traffic are unchanged. Texts and URLs are masked: secret
+formats, the values of the pages' sensitive fields, every secret used in the session, credentials in URLs and the
+values of credential-like query parameters (`token`, `code`, `key`, `sig`, `session`, `state`, …). `filter` matches
+the masked URL, so it cannot be used to find out a masked value. `size` is the body as received (compressed or
+chunked). Patchright keeps the console API off so that pages cannot detect it: on `patchright` only the browser's own
+messages (failed loads) appear, and the result says so. These two tools are not available to ephemeral tokens.
+
 ## Uploading files
 
 Two calls and a `curl` between them:
@@ -425,13 +542,21 @@ type { session, selector: "#password", secret_id: "s9c…", submit: true }
   that submits with GET); later results (`read`, `navigate`, `sessions`, …) return the page's URL and title as they
   are, so a page that puts the secret there shows it to the agent from then on.
 - **One element.** The type check, the masking mark and the fill all go to the element found first; a page that
-  swaps the field for another one before the fill gets nothing typed. The fill types through the page's keyboard,
-  so a page can still move the focus while it runs. If the checked field didn't get the secret, the call fails and Bosun
-  leaves the page (`about:blank`), so nothing on it can show the secret to a later `read` or `screenshot`; if it
-  did, every field that holds it is masked.
+  swaps the field for another one before the fill gets nothing typed. Since 0.30 the last check and the write are
+  one step in the page: Bosun sets the field's value and then sends it an `input` event (`inputType` `insertText`)
+  and a `change` event, as a password manager does. Before 0.30 the value was typed through the page's keyboard.
+  The events are not trusted (`isTrusted` is false) and there are no key events, so a page that insists on real
+  keystrokes may not take the value. If the checked field didn't keep the secret (the page moved it on `input`),
+  the call fails and Bosun leaves the page (`about:blank`), so nothing on it can show the secret to a later `read`
+  or `screenshot`; if it did, every field that holds it is masked.
 - **Password fields only, unless you say otherwise.** The field must be an `<input type=password>`. For an OTP, an
   e-mail address or a user name pass `allow_non_password: true`; any text `<input>` or `<textarea>` then takes it.
   Checkboxes, buttons, file inputs and non-inputs are refused. A refusal before the fill leaves the secret unused.
+- **Visible and editable (0.30).** Before the secret is taken, the field must be one a person could see and edit:
+  not `display: none` (itself or an enclosing element), `visibility: hidden`, opacity 0, inert, smaller than 2×2 px,
+  clipped away or outside the page, disabled or read-only. A field that is only there hidden (the password step of a
+  two-step login before "Next") is refused with `TARGET_NOT_VISIBLE` (or `TARGET_NOT_EDITABLE`) after up to 5 s for it
+  to be shown (fading in, a slow "Next"); the secret stays unused, and the log line says so. The same holds for `fill_form`.
 - **Masked afterwards.** A field Bosun typed a secret into counts as a credential field from then on, whatever its
   type or label: by default `read` shows `[masked]` for it (and for the value wherever else it appears in the page dump),
   `screenshot` blacks it out, and it is cleared after a handoff that ends with Give up, like a password field.
@@ -461,7 +586,8 @@ download_get { download_id, inline: false }
 
 Run the `curl` line from `download_get` in the agent's shell. It writes directly to the chosen filename with
 `curl -o` and creates new files with private permissions. The default filename is `secret.txt`. The save result
-reports the UTF-8 byte length and the first eight hex digits of SHA-256. Bosun removes the staged file after a
+reports the UTF-8 byte length and the first eight hex digits of SHA-256 (`sha256_prefix` is `null` for a value under
+16 bytes: that much hash would single a short code out among everything it could be). Bosun removes the staged file after a
 complete fetch, after 15 minutes, or at service restart. The one-time GET is served on the WebSocket MCP port.
 Saved secrets always use this URL, even if `inline: true` is requested. Bosun stages these files itself,
 so they are available regardless of the browser download host allowlist.
@@ -476,6 +602,122 @@ the `SECRETS_REVEAL` fallback (false by default).
 Full-policy tenants can save and reveal in sessions owned by the calling connection. Ephemeral tokens always get
 masked reads. Bosun audits saves and reveals with tenant, page host, element type and byte length. The value
 stays out of these audit lines and out of save and download tool results.
+
+## Secret stores (0.29, opt-in)
+
+With `BOSUN_SECRET_STORES` set, a credential can go from the operator's secret store into a page without passing
+through the agent, and a value a page generated can go straight into the store. Nothing of this exists unless the
+setting is there: no tool, no argument, no log.
+
+The operator writes **recipes**. A recipe names one credential in a store and the one place it may go:
+
+```json
+{
+  "stores": {
+    "bao":   { "type": "openbao", "address": "https://bao.example.org:8200", "token_file": "/run/credentials/bosun/bao-token" },
+    "files": { "type": "file", "dir": "/var/lib/bosun-secrets" }
+  },
+  "tenants": {
+    "alice": {
+      "recipes": {
+        "example-login": { "store": "bao", "path": "tenants/alice/example", "field": "password",
+                           "origin": "https://app.example.org", "selector": "input#password",
+                           "submit": true, "submit_to": ["https://app.example.org/session"] }
+      },
+      "save_targets": {
+        "generated": { "store": "files", "path_prefix": "alice/generated/", "origins": ["https://app.example.org"] }
+      }
+    }
+  }
+}
+```
+
+`BOSUN_SECRET_STORES` is that JSON, or the absolute path of a file holding it. It contains no secret values. The
+service refuses to start on an unknown key, store or tenant, or on an origin that is not `https://` (plain http is
+accepted on loopback only).
+
+The agent then works with names:
+
+```text
+secret_recipes {}
+  -> { recipes: [{ name: "example-login", source: "store", origin, selector, field_type, submit, submit_to }], save_targets: [...] }
+navigate { session, url: "https://app.example.org/login" }
+secret_fill { session, recipe: "example-login" }
+  -> { recipe: "example-login", status: "submitted", url, title }
+secret_save { session, selector: "#new-token", store_target: "generated", store_key: "example-pat" }
+  -> { stored: true, store_target: "generated", key: "example-pat", length, sha256_prefix, next }
+```
+
+**Before anything is typed**, `secret_fill` checks that the top-level page has exactly the recipe's origin (scheme,
+host and port; no wildcards, no subdomains) and, if set, its `path_prefix`; that `selector` matches exactly one
+element of the top-level document; that it is an enabled, writable field of the recipe's `field_type` (default
+`password`); and that the field's form, and every `formaction` button of it, submits to a `submit_to` destination
+(default: the recipe's origin; a `submit_to` path covers itself and the paths below it). Only then is the store
+asked, and once it has answered the field and its form are checked again. A refusal says which check failed and what
+Bosun saw (the page's origin, the field's type), and types nothing. Since 0.30 the field must also be **visible and
+editable** before the store is asked: a two-step login that keeps the password field hidden until "Next" gets
+`TARGET_NOT_VISIBLE` (the audit line says so, and the store is not read); call `secret_fill` again after "Next".
+
+**After the fill**, for as long as the session is open, the value is taken out of every text Bosun returns to that
+tenant, also URL-encoded, JSON-escaped, base64 and hex: in `read` (with `secrets_reveal` on as well, and before the
+text is cut to `maxChars`), in the URL and title of every result, in `sessions`, macro results, errors and MCPL push
+events. `secret_reveal` and `secret_save` to a download refuse an element that holds it in any of those forms.
+Screenshots cover it wherever the page shows it. Before a human handoff the value is removed from the page (with input
+events, so a framework that keeps the field's value in its own state drops it too) and kept out while the person has
+the page; the handoff is refused if that fails or the page puts the value back. The same holds for a value written
+with `store_target`.
+
+A session that handles a recipe fill or writes to a save target stops accepting browser downloads, and refuses
+`pdf_save`, for the rest of that session (`SECRET_EXPORT_BLOCKED`). Browser artifacts can contain arbitrary bytes.
+Use a separate session for ordinary browser exports; with a persistent profile, a new session on it is still
+logged in.
+
+| | Installation level | Tenant level |
+| --- | --- | --- |
+| Stores | `stores` | – (a recipe names the store it reads) |
+| Recipes | `recipes`: every tenant with policy `full`; `{tenant}` in `path` is replaced by the tenant's name | `tenants.<name>.recipes`: replaces an installation recipe of the same name; `null` removes it |
+| Save targets | `save_targets`, `{tenant}` in `path_prefix` | `tenants.<name>.save_targets`, same rules |
+
+Tenants with policy `ephemeral` get none of this, and tenants cannot define recipes through a tool: an agent must
+not be able to authorise itself.
+
+Recipe keys: `store`, `path`, `field`, `origin`, `path_prefix`, `selector`, `field_type` (`password`, `text`,
+`email`, `tel`, `number`, `url`, `search`, `textarea`, `any`), `submit` (press Enter after the fill; default false),
+`submit_to`, `description`. Save target keys: `store`, `path_prefix` (ends with `/`), `field`, `origins` (required;
+write `["*"]` for any page), `overwrite` (default false: an existing entry is an error), `description`.
+
+| Store `type` | Reads | Writes | Options |
+| --- | --- | --- | --- |
+| `file` | a file under `dir`; with `field`, a string member of a JSON file | `0600` files in `0700` directories, atomically | `dir`, `read_only` |
+| `env` | the variable `<prefix><PATH>` (capitals, other characters become `_`) | – | `prefix` (default `BOSUN_SECRET_`). Values are taken at start and removed from the environment |
+| `openbao` (or `vault`) | KV v2 `data.data[field]` (default field `value`) | read, merge, write under check-and-set | `address`, `mount` (default `secret`), `kv_version` (2 or 1), `token_file` **or** `wrapping_token_file` (+ `wrapping_creation_path`), `namespace`, `ca_file`, `timeout_ms`, `read_only` |
+| `1password` | `op read op://<path>/<field>` | – | `command`, `token_file`, `timeout_ms`. Experimental: tested against a stand-in CLI only |
+| `bitwarden` | `bws secret get <id>` → `value` | – | as above. Experimental |
+
+`token_file` is read for every request, so an OpenBao Agent (or anything else that renews the token) can replace a
+short-lived token in place. `wrapping_token_file` holds a single-use OpenBao response-wrapping token (e.g. from
+`bao token create -wrap-ttl=5m -policy=bosun`). Bosun unwraps it once, on first use, and keeps the real token in
+memory only; with `wrapping_creation_path` it first checks where the wrapping token was created. A spent or foreign
+wrapping token is an error, which is how a copied file is noticed. Give the token a policy limited to the paths the
+recipes name.
+
+A recipe with `"store": "client"` has no store: its value comes from the agent's side over the one-time PUT of
+`secret_create`, and `secret_fill { recipe, secret_id }` applies the same page checks to it. That is the way to pin
+where an existing `secret_create` flow may type (a refusal does not use the secret up).
+
+**Tenant sandbox.** Stores, tokens and paths stay in the gateway. A worker whose tenant has a recipe or a save target
+gets one more Unix socket in its relay directory; the socket is the tenant, so a worker can ask only for its own
+tenant's recipes. The worker checks the page, receives one value, types it and holds it in memory until the session
+closes.
+
+**Audit.** Every store operation appends one JSON line to `<BROWSER_DATA>/audit/secrets.jsonl` (`0600`; rotated to
+`.1` at 10 MB) and to stderr: time, tenant, action (`resolve`, `fill`, `save`), recipe or target, store, path, field,
+session, page origin, status and error code. Never a value, its length or a hash.
+
+What it does not do: the page at the recipe's origin gets the value and can do with it what it likes; a value under
+three characters is not scrubbed; a page that transforms the value (hashes it, draws it on a canvas) can show that
+form; and once the login succeeded, the session cookie is the credential. `secret_create`, `type` with `secret_id`,
+`secret_save`, `secret_reveal` and `secret_settings_*` work as before. Design: [docs/design/0.29-secret-stores.md](docs/design/0.29-secret-stores.md).
 
 ## Downloading files
 
@@ -802,8 +1044,8 @@ arrived on average and up to about 40 minutes after (longer in quiet hours). Sev
 Bosun can attend a **Google Meet** or a **Zoom** meeting, record its audio, optionally capture the meeting page as video, and leave. There are two ways to use it.
 
 **Mode 1, notetaker (record only).** `meeting_join { url }` and nothing else. No ElevenLabs key, no voice, and the
-microphone is never unmuted. Bosun announces itself in the chat, records, and leaves when the meeting ends. Afterwards
-the agent calls **`recording_get { meeting_id }`**, downloads the file with the `curl` line it returns, and transcribes
+microphone is never unmuted. By default Bosun posts a recording notice in the chat. It records and leaves when the
+meeting ends. Afterwards the agent calls **`recording_get { meeting_id }`**, downloads the file with the `curl` line it returns, and transcribes
 it with any tool (whisper, Plaud, ElevenLabs batch, …). This is the mode for a passive notetaker agent.
 
 ```jsonc
@@ -824,8 +1066,8 @@ cannot open it, so fetch it with `recording_get`.
 **Mode 2, participant.** `meeting_join { url, live_transcript: true }` and the speaking tools: the agent hears the
 call as text while people speak, and can speak, mute and unmute, raise a hand, answer on the meeting channel and speak
 speculatively (see [Live transcript and speaking](#live-transcript-and-speaking)). It needs
-`ELEVENLABS_API_KEY` for the live transcript (Scribe realtime); the Supertonic voice speaks without the key, only the
-live transcript does not work without it. When to speak is always the agent's call: Bosun only provides the
+`ELEVENLABS_API_KEY` (Scribe realtime) or `OPENROUTER_API_KEY` for the live transcript; the Supertonic voice
+speaks without a key, only the live transcript does not work without one. When to speak is always the agent's call: Bosun only provides the
 mechanism. The recording is made in this mode too.
 
 | Tool | Mode 1 (notetaker) | Mode 2 (participant) |
@@ -834,7 +1076,7 @@ mechanism. The recording is made in this mode too.
 | `meeting_status`, `meeting_chat_read`, `meeting_chat_send` | yes | yes |
 | `meeting_stop_recording`, `meeting_leave`, `meeting_recording_delete` | yes | yes |
 | **`recording_get`** | **yes: how the agent gets the audio** | yes |
-| `meeting_transcript`, the `bosun:meeting-transcript` events | no (needs a live transcript) | yes, needs `ELEVENLABS_API_KEY` |
+| `meeting_transcript`, the `bosun:meeting-transcript` events | no (needs a live transcript) | yes, needs `ELEVENLABS_API_KEY` or `OPENROUTER_API_KEY` |
 | `meeting_speak`, `meeting_stop_speaking`, `meeting_mute`, `meeting_raise_hand` | not used (the microphone stays muted) | yes (`meeting_speak` with the Supertonic voice needs no key; the ElevenLabs voice does) |
 | `speech_settings_get` / `speech_settings_set`, the meeting channel, speculative speech | not used | yes |
 
@@ -847,14 +1089,15 @@ Platforms:
 
 ```jsonc
 meeting_join({ "url": "https://meet.google.com/abc-defg-hij" })   // name, announce_text, announce ("chat" | "host" | "none"),
-                                                                   // max_wait_admit_min (10), profile, engine, leave_on_optout (true)
+                                                                   // max_wait_admit_min (10), profile, engine, optout_detection,
+                                                                   // leave_on_optout (true)
 meeting_join({ "url": "https://us02web.zoom.us/j/81234567890?pwd=…", "profile": "zoom" })
 //  -> { "meeting_id": "m1a2b3c4d5e6", "platform": "zoom", "state": "waiting", "joined_as": "account", ... }
 meeting_join({ "url": "https://meet.google.com/abc-defg-hij", "profile": "google", "dry_run": true })
 //  -> { "dry_run": true, "state": "lobby", "lobby": "account", "join_button": "Ask to join without microphone & camera",
 //       "microphone": "on (no device found)", "camera": "no device", "challenge": false, "page": "…/meet/abc-defg-hij", ... }
 meeting_status({ "meeting_id": "m1a2b3c4d5e6" })   // joining | waiting | admitted | recording | ended, participants, recording_seconds,
-                                                   // announce: { mode, sent_to: everyone | host | none | failed, reason, failures }
+                                                   // announce: { mode, source, sent_to, reason?, failures? }, optout: { mode, source }
 meeting_chat_read({ "meeting_id": "…", "since": 0 })      meeting_chat_send({ "meeting_id": "…", "text": "…" })
 meeting_stop_recording({ "meeting_id": "…", "delete": true })   meeting_leave({ "meeting_id": "…" })
 meeting_recording_delete({ "meeting_id": "…" })
@@ -877,11 +1120,11 @@ meeting_stop_speaking({ "meeting_id": "…" })   meeting_mute({ "meeting_id": "�
    - **Zoom links** (`zoom.us/j/<id>?pwd=…`, any `*.zoom.us` subdomain, webinar `/w/` and web client `/wc/`
      links) are rewritten to the web client, `https://app.zoom.us/wc/<id>/join?pwd=…`, so Zoom's "open the app"
      page doesn't come up. If it does anyway, Bosun clicks "Launch Meeting" and then "Join from your browser".
-2. **Lobby:**
+2. **Joining:**
    - Microphone and camera must be **verifiably off** before joining. Bosun switches a device off and checks it,
      unless Meet shows the device doesn't exist ("Camera not found" / "Kamera nicht gefunden") and no control shows
      it on; then it already counts as off. If neither can be confirmed, Bosun does not join.
-   - A guest types its name (default `Glassy (notetaker)`). A signed-in Meet profile has no name field and joins
+   - A guest uses the resolved display name (built-in default `Notetaker`). A signed-in Meet profile has no name field and joins
      under the account's name, so `name` is ignored. Zoom fills in a signed-in account's name, and Bosun keeps it; an
      empty field (Zoom's web client shows one to signed-in accounts too) gets `name`.
    - **Zoom:** "Do you want people to see you in the meeting?" and then "Do you want people to hear you in the
@@ -898,6 +1141,9 @@ meeting_stop_speaking({ "meeting_id": "…" })   meeting_mute({ "meeting_id": "�
      A join button that
      is still disabled ("Getting ready...") is waited for, up to 25 s. Bosun then waits up to
      `max_wait_admit_min` for admission. `meeting_status` shows `joined_as`: `account` or `guest`.
+   - **Meet, admitted on page load:** Bosun closes the share-link dialog if present and verifies the mic and camera
+     are off before opening chat or recording. If it cannot verify both, it closes the meeting page. A `dry_run`
+     on this path reports `state: "admitted"`, `lobby: null` and `join_button: null` and closes the session.
    - **Meet, account already in the call on another device:** Meet offers "Switch here", which would drop the
      other device. Bosun picks **"Join here too"** (directly, or under "Other ways to join") and uses "Switch here"
      only when Meet offers nothing else.
@@ -915,12 +1161,12 @@ meeting_stop_speaking({ "meeting_id": "…" })   meeting_mute({ "meeting_id": "�
      reCAPTCHA" on every join; that alone is not a captcha, for meetings or for `navigate`. Being removed from Zoom's
      waiting room counts as `denied`; Meet's "No one responded to your request" too.
    - **`dry_run: true`** loads the lobby exactly as a join would (profile, engine, devices) and reports what Bosun
-     sees there, without joining: lobby kind, the button it would click, microphone and camera, a shown challenge,
-     and for Zoom whether the profile is signed in. Use it to check a link or a profile before a meeting.
+     sees there: lobby kind, the button it would click, microphone and camera, a shown challenge, and for Zoom
+     whether the profile is signed in. If Meet admits the profile on load, Bosun verifies the mic and camera are
+     off and closes the session. Use it to check a link or a profile before a meeting.
      [docs/MEETING-BOT-REFERENCES.md](docs/MEETING-BOT-REFERENCES.md) compares the flows with other open-source bots.
 4. Once admitted (Zoom: computer audio joined first, since without it nothing is heard, then microphone and
-   camera checked off again), Bosun opens the chat and **posts the announcement first**, then starts recording. Who
-   is told depends on `announce`:
+   camera checked off again), Bosun opens the chat and handles the announcement before recording.
    - **`"chat"` (default): everyone.** On Zoom the chat is set to Everyone (or "Meeting Group Chat", a meeting with
      continuous meeting chat), and the announcement has to show up in the chat, not marked as private. If the chat
      can't reach everyone (Zoom allows chat with the host only, Meet's chat is turned off, the message doesn't show
@@ -928,26 +1174,54 @@ meeting_stop_speaking({ "meeting_id": "…" })   meeting_mute({ "meeting_id": "�
      fails too, Bosun **records anyway**: `meeting_status` shows `announce.sent_to: "failed"`. Anything short of
      everyone sends `bosun:meeting-announce` with `sent_to`, `reason` and every attempt's error.
    - **`"host"`: the host only**, on Zoom.
-   - **`"none"`: nobody.** Recording starts without any message. Use it only when the meeting owner told you so: the
-     caller is then responsible for everyone knowing they are recorded.
+   - **`"none"`: no recording notice.** The operator is responsible for informing participants about recording.
+     Use a per-call `announce: "none"` only with the meeting owner's approval.
 
-   In every mode the chat is watched and an objection stops and deletes the recording. `announce.reason` says why
+   The chat is watched in every announcement mode. `meeting_status.announce` shows the effective `mode`, its
+   `source` (`call`, `tenant`, `installation`, or `default`), and `sent_to`
+   (`everyone`, `host`, `none`, or `failed` after the announcement step). `announce.reason` says why
    the announcement didn't reach everyone: `chat-restricted` (the chat can't be addressed to everyone),
    `chat-unavailable` (no chat), `sent-privately`, `not-sent` (still in the box), `not-confirmed` (it never showed
    up as Bosun's), and for the host `host-unreachable`. Later messages (`meeting_chat_send`, the opt-out
-   confirmation) go where the announcement went. The default text is in English and German: *"Hi, I'm Glassy, an AI notetaker. I'm recording audio for notes. If you'd
-   rather not be recorded, just say so here in chat (e.g. 'please don't record') and I'll stop and delete the
-   recording."* With `MEETING_OWNER` set it says whose notetaker it is.
+   confirmation) follow the announcement's destination and default to everyone in `none` mode. The built-in
+   English and German notice calls the bot an AI notetaker and describes the enabled capture. It invites objections
+   in chat with opt-out detection on and directs objections to the meeting organizer with detection off. It names
+   the resolved owner when a name is configured. Include any enabled video recording and live transcription in
+   custom wording and explain how participants can object.
 5. While in the call:
    - Every chat message from someone else is pushed to the agent as `bosun:meeting-chat`, with `meeting_id`,
-     `sender` and `text`. `meeting_chat_read` returns them too.
-   - Bosun leaves by itself when the meeting ends, when it is removed, or when it is alone. That is **30 s** after
-     everyone else left (`alone_leave_sec`), or 2 minutes if nobody else has joined yet.
+     `sender`, `text` and `addressed` (whether it names the agent, as on [finals](#group-calls)); an addressed one
+     is also tagged `bosun:addressed` and `chat:addressed`. `meeting_chat_read` returns them too.
+   - Bosun leaves when the meeting ends, when it is removed, or when it has been alone long enough.
+     `first_joiner_wait_sec` defaults to **120 s** alone if nobody else has joined.
+     `alone_leave_sec` defaults to **30 s** once everyone else has left. Both timers take whole seconds from 5 to 3600.
    - The agent can leave with `meeting_leave`.
    - On leaving, `bosun:meeting-ended` carries `meeting_id`, `reason`, `duration_s`, `bytes` and the `recording`:
      path (inside the browser container), size and the hint `call recording_get { meeting_id }`. There is no `file://`
      link: an agent host refuses it, and nothing outside the container can open it. `meeting_status` (ended) has the
      same `path` and hint.
+
+### Meeting defaults
+
+Each `meeting_join` argument overrides the tenant's saved value, which overrides the installation environment,
+which overrides Bosun's built-in default. Use `speech_settings_get` to read and `speech_settings_set` to update the
+tenant's defaults. They use the existing `BROWSER_DATA/speech-settings/<tenant>.json` store and persist across
+restarts. Pass `null` to the setter to return a field to the installation or built-in default.
+
+| Setting | Installation environment | Tenant setting | `meeting_join` argument |
+| --- | --- | --- | --- |
+| Guest display name | `MEETING_BOT_NAME` | `bot_name` | `name` |
+| Notice mode | `MEETING_ANNOUNCE` | `announce` | `announce` |
+| Notice wording | `MEETING_ANNOUNCE_TEXT` | `announce_text` | `announce_text` |
+| Owner in the built-in notice | `MEETING_OWNER` | `owner_name` | `owner_name` |
+| Automatic chat opt-outs | `MEETING_OPTOUT` (`on` / `off`) | `optout_detection` (boolean) | `optout_detection` (boolean) |
+| Wait alone after others leave | `MEETING_ALONE_LEAVE_SEC` | `alone_leave_sec` | `alone_leave_sec` |
+| Wait alone for the first participant | `MEETING_FIRST_JOINER_WAIT_SEC` | `first_joiner_wait_sec` | `first_joiner_wait_sec` |
+
+An empty tenant or call `announce_text` selects the built-in notice. An empty `owner_name` omits the owner from
+that notice. `meeting_status.meeting_settings` reports the values fixed at join time, each with `value` and `source`
+(`call`, `tenant`, `installation`, or `default`). The guest name applies when joining as a guest. The resolved
+notice is an array of chat messages, and `announce.sent_to` reports actual delivery.
 
 **Signed-in profile.** Google turns away anonymous automated guests far more often than signed-in users, and Zoom
 may turn anonymous browser guests away (it admitted them in our tests, but a profile is the dependable way in).
@@ -969,12 +1243,20 @@ Events use the MCPL feature set **`bosun.meeting`** (tags `bosun:meeting-chat`, 
 `bosun:meeting-announce`, `bosun:meeting-ended`, and with 0.15 `bosun:meeting-transcript`,
 `bosun:meeting-transcript-stopped`, `bosun:meeting-speech`); host recipes that list `enabledFeatureSets` need to add it (or `bosun.*`).
 
-**Consent.** Recording starts only after the announcement was tried (or, with `announce: "none"`, without one). No slash commands are needed: a plain-language request
-not to be recorded is enough, in English, German, Ukrainian, Russian or Slovak (`please don't record`, `stop
-recording`, `bitte nicht aufnehmen`, `не записуй`, `не записывай`, `nenahrávaj`, …).
-- **What happens:** Bosun **stops the recording and deletes the file at once**, posts "Recording stopped and
+**Consent.** Recording starts after the announcement step. The effective `none` mode skips the notice and makes the
+operator responsible for informing participants. `MEETING_OPTOUT` controls automatic chat opt-outs independently
+of the announcement mode. It accepts `on` (default) or `off` and is validated at startup.
+Pass `optout_detection: true` or `false` to `meeting_join` to override it for one meeting.
+`meeting_status.optout` shows the effective `mode` (`on` or `off`) and `source` (`call`, `tenant`, `installation`, or `default`).
+
+- **With detection on**, a plain-language request in English, German, Ukrainian, Russian or Slovak is enough
+  (`please don't record`, `stop recording`, `bitte nicht aufnehmen`, `не записуй`, `не записывай`, `nenahrávaj`, …).
+  Bosun **stops the recording and deletes the file at once**, posts "Recording stopped and
   deleted. / Aufnahme gestoppt und gelöscht." in the chat, sends `bosun:meeting-optout` and leaves. With
   `leave_on_optout: false` it stays but never records again in that meeting.
+- **With detection off**, objections still arrive as `bosun:meeting-chat` events. Recording continues until
+  stopped or the meeting ends. The **operator or agent must honor objections**, using
+  `meeting_stop_recording` with `delete: true` to stop and delete the capture and `meeting_leave` when appropriate.
 - **The matcher is conservative.** "don't stop recording", "keep recording" or "record the next steps" do not
   trigger it, and neither do instructions about opting out ("if you'd rather not…", "to opt out, write 'stop
   recording'"): quoted words in a longer message are a mention. Bosun's own messages never count. A message that
@@ -1098,9 +1380,27 @@ speaker are merged, runs under 300 ms are dropped, and Bosun's own names are exc
 A process crash before finalization can leave audio without a sidecar.
 
 
+### ElevenLabs access per tenant
+
+The operator can set `ELEVENLABS_TENANTS=glassy,glassy-swarm` to restrict the installation key to those
+tenant IDs. Use the IDs from `BROWSER_TOKENS`, or `default` for `BROWSER_TOKEN`. Omitting the variable preserves
+access for every tenant. Setting `ELEVENLABS_TENANTS=` denies access by default.
+An operator can explicitly deny or allow a tenant with `ELEVENLABS_TENANT_OVERRIDES`, for example
+`glassy=1,junga=0`. This takes precedence for the named tenants, including when the installation list is empty.
+Restart Bosun after changing the environment. Existing token policies and the API key requirement still apply.
+
+For a denied tenant, `meeting_join { live_transcript: true }` fails before opening the meeting. Join with
+`live_transcript` omitted or false for a recording. When `meeting_speak` or a meeting-channel publish would use
+ElevenLabs, Bosun uses the configured Supertonic service (`TTS_URL`) and returns a `warning`. Meeting speech
+uses the Supertonic voice settings in this case and ignores ElevenLabs voice and model parameters. Channel
+preparation and acknowledgement clips also use Supertonic. `speech_settings_get` reports
+`elevenlabs: "not available for this tenant"`, and `speech_settings_set` refuses `backend: "elevenlabs"`
+and `elevenlabs_*` settings. The operator controls access independently of speech settings.
+
 ### Live transcript and speaking
 
-**Live transcript** (`meeting_join { live_transcript: true }`, off by default; needs `ELEVENLABS_API_KEY`):
+**Live transcript** (`meeting_join { live_transcript: true }`, off by default; needs `ELEVENLABS_API_KEY` and tenant
+access, or `OPENROUTER_API_KEY`: see *Live transcript through OpenRouter* below for what differs):
 - **What it is:** the meeting audio Bosun records is also read by a second ffmpeg as raw PCM (16 kHz mono) and
   streamed to **ElevenLabs Scribe v2 Realtime**: `wss://api.elevenlabs.io/v1/speech-to-text/realtime`, model
   `scribe_v2_realtime`, `audio_format=pcm_16000`, `commit_strategy=vad` (a pause of `vad_silence_s` ends a segment:
@@ -1131,9 +1431,10 @@ A process crash before finalization can leave audio without a sidecar.
     - Two people talking over each other get the one shown longer.
     - The page's highlight lags the voice by a few hundred ms.
   - `meeting_status.speaker_labels` says whether a speaker has been seen at all (`seen` / `none-seen`).
-- **Consent:** it starts and stops **with the recording**: only after the announcement, which then says *"This call
-  is recorded and transcribed live for notes …"* (German too). An opt-out in the chat stops both **at once**, deletes
-  the recording and forgets the transcript's text, and posts *"Recording and live transcript stopped and deleted."*
+- **Consent.** Live transcription starts and stops **with the recording**. When enabled, the built-in notice
+  says in English and German that the audio is also transcribed live. With opt-out detection on, a chat objection
+  stops both **at once**, deletes the recording and forgets the transcript's text, and posts
+  *"Recording and live transcript stopped and deleted."*
   `meeting_stop_recording` stops it too (`delete: true` forgets its text), and so does `meeting_recording_delete`.
 - **Retention at ElevenLabs:** Bosun always asks for zero retention (`enable_logging=false`). ElevenLabs applies it
   only on enterprise and trial plans; otherwise it answers with a warning and logs the session. `meeting_status`
@@ -1147,8 +1448,42 @@ A process crash before finalization can leave audio without a sidecar.
 - **Drops:** a dropped connection is opened again (with growing pauses, 8 tries in a row at most); up to 20 s of
   audio meanwhile is kept and sent once it's back, with the last words as context. A wrong key, a used-up quota or
   unaccepted terms stop it (`reason: error`).
-- `meeting_status` → `live_transcript { state, zero_retention, segments, streamed_min, today_min, daily_cap_min,
-  final_lag_s }`.
+- `meeting_status` → `live_transcript { state, backend, zero_retention, segments, streamed_min, today_min,
+  daily_cap_min, final_lag_s }`.
+
+**Live transcript through OpenRouter** (`OPENROUTER_API_KEY`; chosen when `ELEVENLABS_API_KEY` is not set, or with
+`LIVE_TRANSCRIPT_BACKEND=openrouter`). Same events, `meeting_transcript`, consent, cap and opt-out as above; what
+differs:
+- **How:** the same 16 kHz mono PCM is cut into segments by Bosun itself: a 20 ms frame counts as speech when its
+  level (after an 80 Hz high-pass) is about 10 dB over the noise floor (the quietest moment of the last 5 s) and over
+  about -42 dBFS, so steady hum or music is not sent. A pause of `vad_silence_s` ends a segment; one that reaches 15 s
+  is cut at its quietest moment in the last 2 s, so a long monologue still comes in pieces. A segment with less than
+  0.3 s of speech is never sent (no silence is paid for, and no text is made up from it). Each segment is POSTed as a
+  WAV file (base64 in JSON) to `https://openrouter.ai/api/v1/audio/transcriptions`, model `OPENROUTER_STT_MODEL`
+  (`elevenlabs/scribe-v2`), with word times and language asked for (`verbose_json`; a model that refuses it is asked
+  again without, and `meeting_status` says so in `warnings`).
+- **No partials:** only finals, one per segment (`transcript_partials` changes nothing). Up to 3 requests run at once;
+  finals always come in the order the segments were said. The language is detected per segment: a segment in which
+  someone switches language gets one `lang`.
+- **Latency:** measured with `elevenlabs/scribe-v2` on English and Ukrainian sentences fed in real time
+  (2026-11-27, `vad_silence_s` 0.5): a final 1.2–1.4 s after the speaker stops (the request itself 0.65–0.8 s).
+  `meeting_status` → `live_transcript.request_s` shows the request times of this meeting.
+- **Retention:** Bosun asks OpenRouter for zero data retention (`provider: {zdr: true, data_collection: "deny"}`):
+  OpenRouter then routes only to endpoints it lists as retaining nothing, and refuses the request (HTTP 404, which
+  stops the transcript with the reason) when the model has none. `elevenlabs/scribe-v2` is accepted with it;
+  `openai/whisper-1` is refused (checked 2026-11-27). `zero_retention` in `meeting_status` is `true` once a request was
+  answered with it on (it reflects OpenRouter's routing promise, not a confirmation from the provider);
+  `OPENROUTER_STT_ZDR=0` turns the preference off (`false`).
+- **Errors:** 429, 408, 5xx and failed connections are tried again (growing pauses from 1 s, 6 tries; a 429's
+  `Retry-After` is followed); 400, 401, 402 (credits used up), 403 and 404 stop the transcript (`reason: error`) while
+  the meeting and the recording go on. If OpenRouter falls more than 60 s of speech behind, the oldest waiting segment
+  is dropped (`dropped_min`, a warning).
+- **Cost and cap:** `elevenlabs/scribe-v2` cost about $0.22 per hour of audio sent (OpenRouter's reported `usage.cost`,
+  2026-11-27). The daily cap (`LIVE_TRANSCRIPT_DAILY_MIN`) counts the seconds of segments sent, so pauses are free.
+  A segment that no longer fits under the cap is not sent, and the transcript stops (`daily-cap`).
+- At a stop (leaving, `meeting_stop_recording`) requests already sent get 5 s to answer and still become finals; the
+  segment being spoken at that moment is not sent. The `NODE_DEBUG` refusal and the tenant sandbox's relay apply as
+  for ElevenLabs.
 
 **Speaking** (`meeting_speak`, once admitted and after the announcement):
 - **What is played:** `text`, synthesized by `backend` **`supertonic`** (the local TTS service at `TTS_URL`,
@@ -1157,10 +1492,11 @@ A process crash before finalization can leave audio without a sidecar.
   (`audio_file_id` from `upload_create`, any format ffmpeg reads).
 - **Speech settings** (`speech_settings_get`, `speech_settings_set`; per tenant, kept in
   `BROWSER_DATA/speech-settings/<tenant>.json`): `backend`, `elevenlabs_model`, `elevenlabs_voice`,
-  `supertonic_voice`, `vad_silence_s`, checked like the env values; `null` removes one. What a call leaves out comes
+  `supertonic_voice` and `vad_silence_s`, alongside the [meeting defaults](#meeting-defaults). Pass `null` to reset a setting. What a call leaves out comes
   from the tenant's setting, then the env fallback, then Bosun's default; `speech_settings_get` shows the effective
   values and where each comes from (`tenant`, `env`, `default`). `backend` `elevenlabs` without `ELEVENLABS_API_KEY`
-  falls back to `supertonic` (with a `warning`). A read-only (ephemeral) token may read them, not set them.
+  falls back to `supertonic` (with a `warning`). Tenant access also controls when ElevenLabs defaults apply.
+  A read-only (ephemeral) token may read these settings.
 - **How:** ffmpeg plays it into the meeting's `bosun_mic` sink, whose monitor is the browser's microphone. The join
   still starts muted; `meeting_speak` unmutes for the utterance and mutes again 0.4 s after it ends (`auto_mute`,
   default true; a microphone that was already on stays on). It returns once the audio plays, with `duration_s`,
@@ -1205,9 +1541,11 @@ once the announcement is out.
 - **Incoming:** transcript finals arrive as `channels/incoming`:
   - `messageId` `<meeting>:<seq>`, `threadId` the meeting.
   - `author` is the speaker when known, else "Meeting".
-  - `metadata` `{meeting_id, platform, seq, start_s, end_s, final, lang, speaker, speakers}`, and on finals
-    `turn_seq` and `addressed` (whether the text names the agent, see [Group calls](#group-calls)), tags
-    `bosun:meeting-transcript` and `bosun:meeting=<id>`.
+  - `metadata` `{meeting_id, platform, seq, start_s, end_s, final, lang, speaker, speakers}`. A human final
+    carries `turn_seq`, `addressed` (whether the turn names the agent, see [Group calls](#group-calls)), and the
+    [turn revision fields](#meeting-turn-revisions). Transcript tags are
+    `bosun:meeting-transcript` and `bosun:meeting=<id>`, plus `bosun:addressed` and `chat:addressed` on a final
+    that names the agent.
   - With `agent_partials: true`, partial text comes too, tagged `bosun:partial`, at most every
     `agent_partials_interval_s` (1.5 s), so the agent can prepare.
 - **Speaking:** text the host publishes to the channel (`channels/publish`) is acknowledged at once
@@ -1270,12 +1608,26 @@ a sentence. In 0.17.0 the agent answered that fragment, and what the speaker add
   is said all the same, and the agent decides whether to stop (`meeting_stop_speaking`) or go on. `last_turn_seq` is
   the seq of that last turn, so an agent can tell when it is answering an older one.
 
-**Still thinking (0.17.1).** When the speaker goes on after their turn went to the agent but before the agent answered
-it (no publish and no `meeting_speak` for it yet), within `turn_extend_s` (default 20 s; 0 turns this off):
-- **At once:** the channel gets a message tagged `bosun:meeting-turn-extended`, author `bosun`, metadata `{turn_seq,
-  turn_text, text_so_far, speaker}`. Without the channel it comes as the live event `bosun:meeting-turn-extended`.
-- **The turn is reopened:** it is held again with what the speaker adds. When they are done it comes again as one
-  merged final: `extends_turn` names the old turn, and `merged_seqs` covers both parts.
+### Meeting turn revisions
+
+An unanswered turn can reopen when the same speaker continues within `turn_extend_s` seconds of its latest revision
+(default 20, 0 disables reopening). In 0.28.3, a turn can reopen at most `turn_max_reopens` times (default 3).
+Set `MEETING_TURN_MAX_REOPENS` at installation or `turn_max_reopens` via `speech_settings_set` for a tenant.
+The range is 0–32, and 0 disables reopening. An attempt counts even if no new speech was finalized. After the
+last allowed reopen resolves, the next stretch of speech starts a new turn.
+
+- **Reopen notice.** The channel sends `bosun:meeting-turn-extended` with `turn_id`, the pending `revision`,
+  the previous `turn_seq`, `reopen_attempt` (starting at 1), and `speaker` when known. Without a channel this comes
+  as a live event. The notice contains no transcript. The old `turn_text` and `text_so_far` fields were removed.
+- **Transcript finals.** `turn_id` is the first revision's message ID and stays the same across revisions.
+  `revision` starts at 1 and increases on each finalized extension. `supersedes` is the previous revision's
+  `messageId`, or `null` on revision 1. `extends_turn` still holds the previous revision's numeric `turn_seq`,
+  and `merged_seqs` still lists all the segments through this revision.
+- **Channel text.** With `text_mode: "full"` (revision 1), store the content as the turn's initial text.
+  With `text_mode: "append"`, concatenate the content verbatim to the text of the revision named by
+  `supersedes`. The new content includes the separating space. Fields such as `addressed` and the time range
+  describe the complete revision. A reopen with no new final sends `bosun:meeting-turn-restored` with the
+  existing revision and the same `reopen_attempt`. That revision can be answered again.
 - **Publishes for the old turn:** with `superseded_publish: "drop"` (default) they are not said. The acknowledgement
   is `delivered: false, dropped: true, reason: "superseded_by_new_speech"`, so a host counts it as not delivered.
   With `"speak"` they are said, with `superseded_by_new_speech: true`.
@@ -1284,8 +1636,17 @@ it (no publish and no `meeting_speak` for it yet), within `turn_extend_s` (defau
 - **Acknowledgement:** an acknowledgement still waiting for the old turn (`ack_delay_ms`) is not played, and the
   merged turn gets its own. A clip that already played can't be taken back, so the merged turn's clip then waits out
   `ack_cooldown_s` as usual.
-- **Not reopened:** a turn the agent has answered (its answer may be playing, and barge-in handles that), a turn of
-  someone else, and a turn whose transcript was deleted.
+Hosts should materialize one complete transcript per logical turn before selecting context or scheduling a wake.
+Keep independent state per tenant and meeting, keyed by `turn_id`. Check the speaker when both events identify
+one. Repeated `messageId` values are idempotent. An older revision cannot replace a newer one. If an append arrives
+before its base, buffer it until that base arrives or reconstruct it from `meeting_transcript` using the ordered
+`merged_seqs`. Treat reopen and restore messages as control signals. Use `reopen_attempt` to match them and ignore
+a delayed reopen whose revision has already arrived or whose attempt has already been restored.
+
+Chronicle consumers can retain every revision and reconstruct the text of each from the append chain.
+`transcript_events: "always"` also supplies complete revisions on the push-event lane for a separate archive.
+Hosts using both lanes can route those full events to history so the model receives one transcript. Recording and
+`meeting_transcript` still preserve the original audio and individual finalized segments.
 
 **Drafts: removed in 0.19.0.** `meeting_draft` and the settings `draft_enabled` / `draft_max_new_words` (0.18.0)
 are gone: in a live test the draft fired once, too early, and gave nothing speculative speech doesn't. Setting
@@ -1391,17 +1752,19 @@ shows (Meet: the name on Bosun's own tile, read once Bosun is in with a signed-i
 setting `name_aliases` (up to 20). Case, accents, spelling ("Glassi") and Ukrainian or
 Russian forms ("Гласі", "Глассі", "Гласси" for "Glassy") don't matter. Add the nicknames people actually use:
 `speech_settings_set({ "name_aliases": ["Гласька", "Glassy AI"] })`. Bosun only marks finals and never answers by
-itself.
+itself. Chat messages carry the same `addressed` mark. An addressed final or chat message is also tagged
+`bosun:addressed` and `chat:addressed` (channel message and push event), so a host whose wake policy wakes on
+`chat:addressed` wakes the agent for it and can let the rest wait.
 - Speak when `addressed` is true and the turn asks something of the agent.
 - Stay silent otherwise, or put a clarification in the chat.
-- A question to "everyone" or "the notetaker" without the name is not marked, so add such words to `name_aliases`
-  only if the group uses them for the agent. A word that sounds like the name ("glassy eyes") is marked too, so the
-  agent still reads the turn.
+- "The notetaker" matches the default name `Notetaker`. Add other words the group uses for the agent to
+  `name_aliases`. A word that sounds like the name ("glassy eyes" for a bot named "Glassy") is marked too,
+  so the agent still reads the turn.
 
 **Optional page video.** For slides or screen shares in a group call, pass `record_video: true` on that
 `meeting_join` (see [Meeting page video](#meeting-page-video-0250)). The announcement then mentions video as well.
 
-**Announce and privacy.** The announcement goes to the chat before recording starts, as in every call. In a group,
+**Announce and privacy.** The configured announcement runs before recording starts. In a group,
 check `meeting_status.announce.sent_to`: anything but `everyone` means some people may not have seen it. Then say it
 once by voice (`meeting_speak`) or leave. Everyone can still object in the chat ("please don't record"), and the
 agent should take a spoken objection the same way and call `meeting_stop_recording`.
@@ -1427,8 +1790,10 @@ BROWSER_EPHEMERAL_MAX_SESSIONS=2             # default
 With policy `ephemeral` the server enforces, not just hides:
 
 - `tools/list` shows only `session_open`, `session_close`, `navigate`, `read`, `click`, `type`, `select`, `press`,
-  `hover`, `back`, `wait_for`, `screenshot`, `sessions`, `macro_list`, `macro_get` and `macro_run` (a macro's steps hold
-  to the same set; its macros are those of `BROWSER_MACRO_SOURCE`, see [Macros](#macros)). Any other tool answers `not allowed for this token`, whatever its
+  `hover`, `back`, `wait_for`, `screenshot`, `sessions`, `handle_dialog`, `tabs`, `fill_form` (without `secret_id`),
+  `pdf_save` (the PDF comes back in the result, nothing is written to disk), `speech_settings_get`, `recording_get`,
+  `macro_list`, `macro_get` and `macro_run` (a macro's steps hold
+  to the same set. In shared mode, `BROWSER_MACRO_SOURCE` can point at another tenant's macros. See [Macros](#macros)). Any other tool answers `not allowed for this token`, whatever its
   arguments; its handler is never wired up for the connection.
 - `session_open` refuses `profile` ("profiles are not allowed for this token") and any engine but the default
   (`ENGINE`, which startup checked, so a session never installs a browser). The session manager enforces both for
@@ -1441,8 +1806,9 @@ With policy `ephemeral` the server enforces, not just hides:
   that carries this token.
 - No MCPL push events.
 
-A policy only narrows what the token can do; the tenant is still separate from yours, so it never sees your profiles
-anyway. Egress is not narrowed: block private networks around the service (see [Security notes](#security-notes)).
+The policy limits which tools a token can use. Set a tenant host allowlist and exit list to set its network reach.
+Sandboxed tenants reach the network through their own host relays and need an explicit allowlist entry for private
+addresses.
 
 ### stdio bridge
 
@@ -1516,7 +1882,8 @@ Entries are separated by `;` (or newlines), hosts within an entry by `,`. A host
 
 ### How it is enforced
 
-A tenant that is named gets **its own forward proxy inside the service** (`src/proxy.mjs`, on loopback, with a
+Sandbox workers use the [host relay](docs/TENANT-SANDBOX.md#egress) for all browser traffic.
+In shared mode, a tenant that is named gets **its own forward proxy inside the service** (`src/proxy.mjs`, on loopback, with a
 random password of its own), and **each of its sessions runs in a browser of its own** (a temporary profile,
 removed with the session), launched with that proxy as its only way out
 (`--proxy-bypass-list=<-loopback>`, so not even loopback is exempt; QUIC off and WebRTC's non-proxied UDP off, so
@@ -1526,8 +1893,7 @@ preference before every proxied launch (a persistent profile loses it again on a
 it).
 `camoufox` gets the same as Firefox preferences: loopback through the proxy too
 (`network.proxy.allow_hijacking_localhost`), WebRTC through the proxy only, no HTTP/3, no DNS prefetching. Those
-settings belong to that browser alone — tenants without an allowlist or egress proxy share a browser launched exactly the way upstream
-launches it, so one tenant's allowlist never changes another tenant's networking. Every
+settings belong to that browser alone. In shared mode, tenants without an allowlist or an egress proxy can share a browser. Every
 connection the browser wants — a navigation, each hop of a redirect, a subresource, XHR, a WebSocket from the page
 **or from a worker**, a service-worker fetch, a prefetch — arrives at the proxy as a request or a `CONNECT` and is
 checked against the allowlist before a byte leaves the host:
@@ -1541,8 +1907,9 @@ checked against the allowlist before a byte leaves the host:
 - **Without an egress exit, DNS is resolved by the proxy, once**, and the connection goes to that address, so the address a decision was
   made about is the address that gets used — a name cannot change where it points between the check and the
   connection. A name that resolves into loopback or a private range is only followed if the allowlist names that
-  address as well, so `127.0.0.1:4848` has to be in the list for a name that resolves there. With an egress exit,
-  the hostname is resolved at the exit after a local private-address preflight; see [Egress](#egress) for the DNS trade-off.
+  address as well, so `127.0.0.1:4848` has to be in the list for a name that resolves there. In sandbox mode the
+  host relay resolves and pins the destination for all exits. In shared mode an upstream exit can resolve the
+  original name after a local private-address preflight. See [Egress](#egress).
 - **Nothing is intercepted.** The proxy tunnels TLS (`CONNECT`) and streams plain HTTP; it never terminates TLS,
   rewrites a response or buffers a body. The browser's own rules therefore all still hold: a redirect to another
   allowed host loads **as that host**, with its own origin, storage and cookies, and the tab shows the URL it
@@ -1550,14 +1917,15 @@ checked against the allowlist before a byte leaves the host:
 - `navigate` and `keepalive_set` also check the allowlist up front, so the agent gets a clear refusal instead of a
   403 page, and `navigate`'s tool description names the hosts it may reach.
 
-A tenant that is not named is unrestricted by the host allowlist. Without an egress exit it gets no proxy and a
-browser with upstream's own flags. An egress exit, when selected, still applies (see [Egress](#egress)).
+A sandboxed tenant without an allowlist can reach public destinations through its relay. Access to a private
+address requires an exact allowlist entry for that address. In shared mode an unrestricted tenant uses its selected
+egress exit directly, or connects without a proxy when the selected exit is direct.
 
 ### What it does not do
 
 - The allowlist is host and port, and a `CONNECT` tunnel is not inspected, so an entry without a port allows a
   tunnel to **any** port on that host. Prefer `host:port` entries.
-- It is not a URL filter: a path or a query is never looked at (and never logged).
+- The filter applies to destination hosts and ports. The path and query stay private.
 - Hosts you allow can talk to each other with the browser's normal rules; the allowlist decides reachability, not
   mutual trust. Keep it to the hosts a tenant needs.
 - Plain `http://` goes through the proxy as HTTP/1.1 (no h2c, no QUIC); `https://` is end-to-end inside the tunnel.

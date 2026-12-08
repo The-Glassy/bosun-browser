@@ -51,6 +51,7 @@ function server() {
       return;
     }
     if (u.pathname === '/page') return html(`<title>Page</title><a id="go" href="${q('to', '/dl')}">go</a>`);
+    if (u.pathname === '/login-export') return html('<title>Login</title><input id="password" type="password"><a id="go" href="/bin">Export sample</a>');
     if (u.pathname === '/blob') {
       return html(`<title>Blob</title><button id="go">export</button><script>document.getElementById('go').onclick = () => {
         const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['hello blob'], { type: 'text/plain' })); a.download = 'notes.txt'; a.click(); };</script>`);
@@ -194,6 +195,64 @@ test('allowed host: click reports it, download_get gives a one-time GET URL, and
     assert.ok(!logs.some((l) => l.includes('shh')), 'the query is never logged');
     await c.close();
   } finally { await svc.stop(); }
+});
+
+test('BA-SEC-01: recipe sessions refuse browser exports and ordinary sessions can still download', async (t) => {
+  const svc = await start({ FEATURES_MEETINGS: '0', BOSUN_SECRET_STORES: JSON.stringify({ tenants: { alice: { recipes: {
+    login: { store: 'client', origin: a, selector: '#password' },
+  } } } }) });
+  t.after(() => svc.stop());
+  const client = await connect(svc, TOKEN);
+  t.after(() => client.close());
+  const url = `${a}/login-export`;
+  const session = await openAt(client, url);
+  const staged = await client.call('secret_create');
+  assert.equal(staged.isError, false);
+  const { put_url: putUrl, secret_id: secretId } = staged.json();
+  const put = await fetch(putUrl, { method: 'PUT', body: 'fixture-only-value' });
+  assert.equal(put.status, 201);
+  const filled = await client.call('secret_fill', { session, recipe: 'login', secret_id: secretId });
+  assert.equal(filled.isError, false);
+
+  const { downloads: [refused] } = await clickGo(client, session);
+  assert.equal(refused.state, 'refused');
+  assert.equal(refused.filename, 'download');
+  assert.match(refused.reason, /used a secret recipe or a store save target/);
+  assert.equal((await client.call('download_get', { download_id: refused.download_id })).isError, true);
+  const mcpHttp = svc.wsUrl.replace(/^ws:/, 'http:');
+  assert.equal((await get(`${mcpHttp}/download/${refused.download_id}`, { authorization: `Bearer ${TOKEN}` })).status, 404);
+  const incoming = svc.manager.sessions.get(session).dlDir;
+  await until(() => files(incoming).length === 0);
+
+  const ordinary = await openAt(client, url);
+  const { downloads: [allowed] } = await clickGo(client, ordinary);
+  assert.equal(allowed.state, 'ready');
+  assert.equal(allowed.filename, 'export.docx');
+});
+
+test('BA-SEC-01: a download still in flight at the protection boundary is discarded', async (t) => {
+  const svc = await start({ FEATURES_MEETINGS: '0' });
+  t.after(() => svc.stop());
+  const session = { id: 'sfixture', tenant: 'alice', dlDir: svc.downloads.incoming('alice') };
+  const file = path.join(session.dlDir, 'fixture');
+  fs.writeFileSync(file, 'ordinary fixture');
+  let finish;
+  const finished = new Promise((resolve) => { finish = resolve; });
+  const download = {
+    url: () => `${a}/dl`, page: () => ({ url: () => `${a}/page` }), suggestedFilename: () => 'fixture.txt',
+    _artifact: { _initializer: { absolutePath: file } }, failure: () => finished,
+    cancel: async () => {}, delete: () => fs.promises.rm(file, { force: true }),
+  };
+  const running = svc.downloads.onDownload(session, download);
+  await until(() => svc.downloads.list('alice', session.id)[0]?.check);
+  session.blockPageExports = true;
+  finish(null);
+  await running;
+
+  const [record] = svc.downloads.list('alice', session.id);
+  assert.equal(record.state, 'refused');
+  assert.deepEqual(files(session.dlDir), []);
+  assert.throws(() => svc.downloads.get('alice', record.id), /was refused/);
 });
 
 test('the decision: download host or top-level page origin; anything else is cancelled with the reason', async () => {
@@ -483,11 +542,15 @@ test('robustness: a long name with an emoji, a failed delete keeps its quota, tw
     svc.downloads.sweep();
     await until(() => svc.downloads.used('alice') === 0);
     // A GET whose client reads nothing is cut off once the file is past its expiry; then the file goes.
-    const d3 = (await clickGo(c, await openAt(c, `${a}/page?to=/dl?kb=4096`))).downloads[0];
-    const g = (await c.call('download_get', { download_id: d3.download_id })).json();
-    const req = http.get(g.get_url, (res) => res.pause()); // never reads
-    req.on('error', () => {});
+    const session = await openAt(c, `${a}/page?to=/dl?kb=32768`);
+    const d3 = (await clickGo(c, session)).downloads[0];
     const f3 = svc.downloads.files.get(d3.download_id);
+    await until(() => f3.state === 'ready', 15_000);
+    const link = await c.call('download_get', { download_id: d3.download_id });
+    assert.equal(link.isError, false, link.text);
+    // The response must exceed the loopback socket's buffers to actually stall.
+    const req = http.get(link.json().get_url, (res) => res.pause());
+    req.on('error', () => {});
     await until(() => f3.sending, 5000);
     svc.downloads.sweep(Date.now() + 3600_000 + 120_000);
     await until(() => !f3.sending, 5000);

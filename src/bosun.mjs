@@ -14,16 +14,24 @@ import { Downloads } from './downloads.mjs';
 import { Secrets } from './secrets.mjs';
 import { SecretSettings } from './secret-settings.mjs';
 import { Macros } from './macros.mjs';
+import { startTenantService } from './tenant-sandbox.mjs';
+import { SecretAudit, SecretGuard, SecretStores } from './stores/index.mjs';
+import { connectSecretBroker } from './stores/broker.mjs';
 
-export async function startService(cfg, { engines, keepalive: kaOpts = {}, meetings: mOpts = {} } = {}) {
+export async function startService(cfg, { engines, keepalive: kaOpts = {}, meetings: mOpts = {}, wsSocket, liveSocket } = {}) {
+  if (cfg.tenantSandbox && !wsSocket) return startTenantService(cfg);
+  if (cfg.warnUnsafeShared) console.error('bosun: WARNING — multiple tenants share one process; enable isolation with BOSUN_TENANT_SANDBOX=on');
   let live = null;
   if (cfg.live) {
-    live = createLiveView({ port: cfg.live.port, host: cfg.live.host, baseUrl: cfg.live.baseUrl, ttlMs: cfg.handoffTtlMs });
+    live = createLiveView({ port: cfg.live.port, host: cfg.live.host, baseUrl: cfg.live.baseUrl, socketPath: liveSocket, ttlMs: cfg.handoffTtlMs });
     await live.listen();
   }
   const manager = new SessionManager(cfg, { live, engines });
   // The default engine (package and browser binary) must be installed; others are checked when a session asks.
-  try { await manager.engines.check(cfg.engine, cfg); } catch (e) { await live?.close(); throw e; }
+  try {
+    if (wsSocket) await manager.engines.checkLaunch(cfg.engine, cfg);
+    else await manager.engines.check(cfg.engine, cfg);
+  } catch (e) { await live?.close(); throw e; }
   const events = manager.events = new EventBus();
   let keepalive;
   try {
@@ -37,11 +45,31 @@ export async function startService(cfg, { engines, keepalive: kaOpts = {}, meeti
     // Secrets to type (type with secret_id): in memory only, so a restart drops them.
     manager.secrets = new Secrets();
     manager.secretSettings = new SecretSettings(cfg);
+    // Values a store handed out (or took in), scrubbed from what the tools return; and the stores themselves: in
+    // this process, or (a sandboxed worker) behind the gateway's socket for this tenant. Neither exists unless
+    // BOSUN_SECRET_STORES is set.
+    manager.guard = new SecretGuard();
+    if (cfg.secretBroker) {
+      const client = await connectSecretBroker(cfg.secretBroker);
+      manager.secretStores = { forTenant: () => client, close() {} };
+    } else if (cfg.secretStores) {
+      manager.secretStores = new SecretStores(cfg.secretStores, { audit: new SecretAudit(cfg.dataDir) });
+    }
     // Macros: JSON files per tenant in the data volume.
     manager.macros = new Macros(cfg);
   } catch (e) { await live?.close(); throw e; }
   if (cfg.keepalive) keepalive.start();
-  const ws = cfg.ws ? await startWsServer({ cfg, manager }) : null;
+  let ws;
+  try {
+    ws = cfg.ws || wsSocket ? await startWsServer({ cfg, manager, socketPath: wsSocket }) : null;
+  } catch (e) {
+    await Promise.allSettled([keepalive.stop(), manager.meetings?.stop(), live?.close()]);
+    await manager.closeAll();
+    manager.secrets?.close();
+    manager.secretStores?.close();
+    await Promise.allSettled([manager.uploads?.close(), manager.downloads?.close()]);
+    throw e;
+  }
 
   let closing = null;
   const shutdown = () => (closing ??= (async () => {
@@ -51,6 +79,8 @@ export async function startService(cfg, { engines, keepalive: kaOpts = {}, meeti
     await Promise.allSettled([ws?.close(), live?.close()]);
     await manager.closeAll();
     manager.secrets?.close();
+    manager.secretStores?.close();
+    manager.guard?.close();
     await Promise.allSettled([manager.uploads?.close(), manager.downloads?.close()]);
   })());
   return { cfg, live, manager, ws, keepalive, events, meetings: manager.meetings ?? null, uploads: manager.uploads ?? null, downloads: manager.downloads, secrets: manager.secrets, macros: manager.macros, shutdown };
@@ -82,11 +112,15 @@ export function guardDriverRejections(log = (...a) => console.error(...a)) {
 
 export async function main(env = process.env) {
   const cfg = loadConfig(env);
-  // ElevenLabs and egress secrets live in cfg only: no browser or helper process inherits their environment values.
+  // ElevenLabs, OpenRouter and egress secrets live in cfg only: no browser or helper process inherits their environment values.
   if (env === process.env) {
     delete process.env.ELEVENLABS_API_KEY;
+    delete process.env.OPENROUTER_API_KEY;
     delete process.env.BROWSER_EGRESS_PROXY;
     delete process.env.BROWSER_EGRESS_PROXIES;
+    delete process.env.BOSUN_METRICS_TOKEN;
+    // An env store took its values at loadConfig: no browser or helper inherits them.
+    for (const k of cfg.secretStores?.envKeys ?? []) delete process.env[k];
   }
   guardDriverRejections();
   // Never silent: an unsandboxed browser is said out loud at every start.
@@ -109,7 +143,9 @@ export async function main(env = process.env) {
     console.error(`bosun: MCP over WebSocket on ${cfg.ws.host}:${svc.ws.port}${cfg.ws.allowNoToken ? ' (NO AUTH — local development)' : ''}`);
   } else {
     process.stdin.on('close', () => exit(0));
-    await buildServer({ manager: svc.manager, owner: 'stdio', tenant: 'default', cfg, policy: policyOf(cfg, 'default') }).connect(new StdioServerTransport());
+    const stdio = new StdioServerTransport();
+    if (svc.connectStdio) await svc.connectStdio(stdio, () => exit(1));
+    else await buildServer({ manager: svc.manager, owner: 'stdio', tenant: 'default', cfg, policy: policyOf(cfg, 'default') }).connect(stdio);
   }
   if (svc.live) console.error(`bosun: live view on ${cfg.live.host}:${svc.live.port}`);
   return svc;
