@@ -126,7 +126,9 @@ export async function connect(svc, token = TOKEN, { capabilities } = {}) {
     let r;
     try { r = await c.callTool({ name, arguments: args }, undefined, opts); } catch (e) { return { isError: true, text: e.message }; }
     const text = (r.content || []).filter((x) => x.type === 'text').map((x) => x.text).join('\n');
-    return { isError: !!r.isError, text, result: r, json: () => JSON.parse(text) };
+    // json: the result itself, the first text part (0.30 may add a part with the session's notices after it).
+    const first = (r.content || []).find((x) => x.type === 'text')?.text ?? text;
+    return { isError: !!r.isError, text, result: r, json: () => JSON.parse(first) };
   };
   c.open = async (args = {}) => {
     const r = await c.call('session_open', args);

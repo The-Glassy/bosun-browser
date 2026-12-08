@@ -75,7 +75,11 @@ export function loadConfig(env = process.env) {
     secretsRevealEnv: flag(env, 'SECRETS_REVEAL', null),
     shotsPerSession: int(env, 'SHOTS_PER_SESSION', 20, 1, 1000),
     maxInflight: int(env, 'MAX_INFLIGHT', 8, 1, 1000), // concurrent tool calls per connection
-    maxPagesPerSession: int(env, 'MAX_PAGES_PER_SESSION', 5, 1, 100),
+    maxPagesPerSession: int(env, 'MAX_PAGES_PER_SESSION', 5, 1, 100), // sessions without tabs (keepalive visits, meetings)
+    // Tabs of an agent's sessions (tabs.mjs): all the tabs a tenant's sessions hold together; and how long a
+    // JavaScript dialog waits for handle_dialog before it is dismissed.
+    maxTabsPerTenant: 8, // MAX_TABS_PER_TENANT, set below (its default follows the tenant's session cap)
+    dialogTimeoutMs: int(env, 'DIALOG_TIMEOUT_SEC', 30, 1, 600) * 1000,
     maxDomNodes: int(env, 'MAX_DOM_NODES', 60000, 100, 10_000_000),
     // Per-call deadline of each tool, ms (src/deadline.mjs): TOOL_TIMEOUT_SEC for all, TOOL_TIMEOUTS per tool.
     toolTimeouts: parseToolTimeouts(env),
@@ -195,6 +199,9 @@ export function loadConfig(env = process.env) {
     cfg.uploadBaseUrl = u.href.replace(/\/+$/, '');
   }
   cfg.maxSessionsPerTenant = int(env, 'MAX_SESSIONS_PER_TENANT', cfg.maxSessions, 1, cfg.maxSessions);
+  // Every agent session has one tab, so fewer tab slots than sessions would refuse session_open before the session
+  // cap is reached. Unset: 8, or the session cap where that is larger. Set lower on purpose, it limits the sessions.
+  cfg.maxTabsPerTenant = int(env, 'MAX_TABS_PER_TENANT', Math.max(8, cfg.maxSessionsPerTenant), 1, 1000);
   cfg.policies = parsePolicies(env, cfg.tokens);
   // A read-only token never writes a file: naming one for downloads is a mistake, not something to ignore.
   for (const t of cfg.downloadAllow.keys()) {

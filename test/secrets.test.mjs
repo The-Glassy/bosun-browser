@@ -503,10 +503,10 @@ test('DEBUG with a Playwright log that prints typed text: secrets refused', asyn
   await c.close();
 });
 
-test('no secret of these tests is in any tool result, PUT answer or log line; the log has id and length', () => {
+test('no secret of these tests is in any tool result, PUT answer or log line; the log records the tenant, session and length', () => {
   const all = [PW, OTP, 'once-only-secret', 'expiring-secret', 'late-secret', 'alice-only-secret', 'two\nlines', 'echo me & you/100%', 'echo+me', 'swap-target-secret', 'alpha', 'debug-refused-secret', 'refocus-target', 'decoy-target', 'cd-esc', 'editable-target', 'second-line', 'debug-put-secret'];
   for (const text of results) for (const v of all) assert.ok(!text.includes(v), `${v} in a result: ${text}`);
   for (const line of logs) for (const v of all) assert.ok(!line.includes(v), `${v} in the log: ${line}`);
   assert.ok(logs.some((l) => /^bosun: secret s[0-9a-f]{16} of tenant alice: received, \d+ bytes$/.test(l)));
-  assert.ok(logs.some((l) => /^bosun: secret s[0-9a-f]{16} of tenant alice: typed in session \S+, \d+ bytes$/.test(l)));
+  assert.ok(logs.some((l) => /^bosun: secret of tenant alice: typed in session \S+, \d+ bytes$/.test(l)));
 });

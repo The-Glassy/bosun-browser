@@ -13,6 +13,7 @@ import { startRelayProxy } from './tenant-network.mjs';
 import { startTenantProxy } from './proxy.mjs';
 import { checkSessionCookieLogs, deleteSessionCookies, restoreSessionCookies, saveSessionCookies } from './session-cookies.mjs';
 import { currentCall, timeoutMessage } from './deadline.mjs';
+import { Tabs, dialogOpenError } from './tabs.mjs';
 
 export const HANDOFF_ACTIVE = 'a human is working in this tab (handoff active) — call handoff_wait first';
 const CLOSE_DEADLINE_MS = 10_000; // default; manager.closeDeadlineMs
@@ -94,6 +95,7 @@ export class SessionManager {
     this.sessions = new Map(); // id -> session
     this.used = 0; // reserved + open + still closing
     this.tenantUse = new Map();
+    this.tabOpens = new Map(); // primary tabs reserved while an agent context is starting
     this.profilesInUse = new Set();
     this.pendingOpens = new Set();
     this.disposals = new Set(); // disposals still closing their context
@@ -140,7 +142,9 @@ export class SessionManager {
   // media: {args, env} for a meeting's own browser process (see engines.mjs). downloads: the session may keep what
   // its pages download, if the tenant's download allowlist lets it (sessions the agent opens; keepalive visits and
   // meetings never download).
-  async open({ owner, tenant, profile, locale, timezone, engine, egress, keep_session_cookies, preempt = true, media = null, downloads = false }) {
+  // tabs: the session follows the tabs its pages open and holds the dialogs they show for the agent (tabs.mjs;
+  // sessions the agent opens). Without it, popups over the cap are closed and dialogs are dismissed at once.
+  async open({ owner, tenant, profile, locale, timezone, engine, egress, keep_session_cookies, preempt = true, media = null, downloads = false, tabs = false }) {
     if (this.closing) throw new Error('service is shutting down');
     if (keep_session_cookies !== undefined && typeof keep_session_cookies !== 'boolean') throw new Error('keep_session_cookies must be a boolean');
     if (keep_session_cookies !== undefined && !profile) throw new Error('keep_session_cookies requires a persistent profile');
@@ -165,13 +169,13 @@ export class SessionManager {
     };
     try {
       // agent: a session the agent opened (it hears why a download was refused even when its tenant may not download).
-      return await this.openTracked({ owner, tenant, profile, profileKey, locale, timezone, def, egress, keep_session_cookies, preempt, media, ephemeral, downloads: downloads && !media && !!this.downloads?.allowFor(tenant), agent: downloads && !media && !ephemeral });
+      return await this.openTracked({ owner, tenant, profile, profileKey, locale, timezone, def, egress, keep_session_cookies, preempt, media, ephemeral, downloads: downloads && !media && !!this.downloads?.allowFor(tenant), agent: downloads && !media && !ephemeral, tabs: tabs && !media });
     } finally {
       untrack();
     }
   }
 
-  async openTracked({ owner, tenant, profile, profileKey, locale, timezone, def, egress, keep_session_cookies, preempt, media, ephemeral, downloads, agent = false }) {
+  async openTracked({ owner, tenant, profile, profileKey, locale, timezone, def, egress, keep_session_cookies, preempt, media, ephemeral, downloads, agent = false, tabs = false }) {
     // The profile was just closed (by session_close, a dropped connection, idle or crash) and its browser is still
     // shutting down; or a background keepalive holds it. Wait for it rather than refusing.
     if (profileKey && this.profilesInUse.has(profileKey)) {
@@ -187,7 +191,20 @@ export class SessionManager {
     const tMax = ephemeral ? this.cfg.ephemeralMaxSessions : this.cfg.maxSessionsPerTenant;
     if (tUse >= tMax) throw new Error(`session limit ${tMax} for this tenant reached; close one`);
     if (profileKey && this.profilesInUse.has(profileKey)) throw new Error(`profile ${profile} is already open in another session`);
-    // Reserve synchronously, before any await, so concurrent opens can't overshoot the caps.
+    // Reserve synchronously, before any await, so concurrent opens and popups share the tab cap.
+    if (tabs) {
+      const why = this.tabRoom(tenant);
+      if (why) throw new Error(why);
+      this.tabOpens.set(tenant, (this.tabOpens.get(tenant) ?? 0) + 1);
+    }
+    let tabReserved = tabs;
+    const releaseTab = () => {
+      if (!tabReserved) return;
+      tabReserved = false;
+      const n = this.tabOpens.get(tenant) - 1;
+      if (n) this.tabOpens.set(tenant, n);
+      else this.tabOpens.delete(tenant);
+    };
     this.used++;
     this.tenantUse.set(tenant, tUse + 1);
     if (profileKey) this.profilesInUse.add(profileKey);
@@ -249,14 +266,25 @@ export class SessionManager {
           egress: egressName, egressProxy, proxyRoute: this.allowList(tenant) || this.cfg.sandboxRoutes ? proxy : null,
           dlDir, // null: the context refuses downloads
         };
+        if (tabs) {
+          s.tabs = new Tabs(s, { dialogTimeoutMs: this.cfg.dialogTimeoutMs, scrub: (text) => this.guard?.scrub(tenant, text) ?? text });
+          s.tabs.add(page);
+        }
+        releaseTab();
         this.sessions.set(s.id, s);
         this.watchPage(s, page);
         if (dlDir || (agent && this.downloads)) this.downloads.watch(s);
         ctx.on('close', () => this.dispose(s, 'context-closed'));
-        // Popups over the cap are closed; while a wedged page is replaced, afterwards (recover).
-        ctx.on('page', (extra) => { if (!s.replacing && ctx.pages().length > this.cfg.maxPagesPerSession) extra.close().catch(() => {}); });
+        // Popups over the cap are closed; while a wedged page is replaced, afterwards (recover). A session with tabs
+        // takes them in as tabs while the caps allow.
+        ctx.on('page', (extra) => {
+          if (s.tabs) return this.onTab(s, extra);
+          if (!s.replacing && ctx.pages().length > this.cfg.maxPagesPerSession) extra.close().catch(() => {});
+        });
+        if (s.tabs) for (const extra of ctx.pages()) if (extra !== page) this.onTab(s, extra);
         return s;
       } catch (e) {
+        releaseTab();
         if (ctx) await Promise.race([ctx.close().catch(() => {}), sleep(CLOSE_DEADLINE_MS)]);
         if (await this.reclaim({ dir, tmpDir, release, what: `failed open (${def.name})` })) {
           if (claimed) unclaimProfile(profileDir);
@@ -292,9 +320,95 @@ export class SessionManager {
       if (s.navs.length > 100) s.navs.shift();
     });
     const mine = () => s.page === page && s.retiring !== page;
-    page.on('close', () => { if (mine()) this.dispose(s, 'page-closed'); });
-    page.on('crash', () => { if (mine()) this.dispose(s, 'page-crashed'); });
+    page.on('close', () => { if (s.tabs) this.tabGone(s, page); else if (mine()) this.dispose(s, 'page-closed'); });
+    // A tab that is not the selected one crashing is closed (its tab goes); the selected one ends the session.
+    page.on('crash', () => { if (mine()) this.dispose(s, 'page-crashed'); else if (s.tabs?.of(page)) page.close().catch(() => {}); });
   }
+
+  // A page the session's context opened (popup, target=_blank): a tab of the session while the tenant's sessions
+  // together have fewer than MAX_TABS_PER_TENANT, otherwise closed at once.
+  // The agent hears of it in the next result of the session; it stays on the tab it selected. While a human has the
+  // session (handoff), a tab the handed-over tab opens is selected, and the live view follows it.
+  onTab(s, page) {
+    if (s.replacing || s.disposed || s.tabs.of(page)) return;
+    const why = this.tabRoom(s.tenant, { popup: true });
+    if (why) {
+      Promise.race([page.close({ runBeforeUnload: false }), sleep(5000)]).catch(() => {}).then(() => {
+        if (!page.isClosed() && !s.disposed) this.dispose(s, 'tab-cap-close-failed');
+      });
+      s.tabs.notice({ event: 'tab_closed', url: '', reason: why });
+      return;
+    }
+    const t = s.tabs.add(page);
+    trackPasswords(page, s.tracker).catch(() => {});
+    this.watchPage(s, page);
+    s.tabs.notice({ event: 'tab_opened', tab: t, human: !!s.handoff });
+    page.opener().then((o) => {
+      const from = o ? s.tabs.of(o) : null;
+      if (from) t.opener = from.id;
+      if (from && s.handoff && o === s.page && s.tabs.of(page)) this.selectTab(s, t);
+    }, () => {});
+  }
+
+  // Why the tenant's agent sessions may not have another tab, or null. popup: a tab a page opened. Those never take
+  // the last free slot while the tenant may still open a session, so a page that opens popups cannot by itself keep
+  // the tenant from opening its next session. A session's first tab takes any free slot.
+  tabRoom(tenant, { popup = false } = {}) {
+    let n = this.tabOpens.get(tenant) ?? 0, sessions = n;
+    for (const x of this.sessions.values()) if (x.tenant === tenant && x.tabs) { n += x.tabs.count; sessions++; }
+    const sessionCap = policyOf(this.cfg, tenant) === 'ephemeral' ? this.cfg.ephemeralMaxSessions : this.cfg.maxSessionsPerTenant;
+    const kept = popup && sessions < sessionCap ? 1 : 0;
+    if (n + kept >= this.cfg.maxTabsPerTenant) {
+      return `this token's agent sessions have reached ${n} tabs (MAX_TABS_PER_TENANT ${this.cfg.maxTabsPerTenant}${kept ? '; the last one is kept for a session it may still open' : ''}); close a tab or session`;
+    }
+    return null;
+  }
+
+  // The page tools act on tab t from now on; a live view (handoff) shows it.
+  selectTab(s, t) {
+    if (s.page === t.page) return;
+    s.page = t.page;
+    s.navs.length = 0; s.ctxErrors.length = 0; s.wallSeen = null;
+    Promise.race([t.page.bringToFront(), sleep(2000)]).catch(() => {});
+    const h = s.handoff;
+    if (!h) return;
+    const guarded = this.guard?.values(s.id) ?? [];
+    if (!guarded.length) { h.setPage(t.page); return; }
+    // A popup can appear after the initial scrub. Pause the stream until the new page passes it too.
+    h.setPage(null);
+    const page = t.page;
+    const current = () => s.handoff === h && s.page === page && !s.disposed;
+    const prepare = async () => {
+      await page.waitForLoadState('domcontentloaded', { timeout: 5000 });
+      if (!current()) return;
+      const revision = t.revision;
+      await this.scrubHandoffPages([page], guarded);
+      if (!current()) return;
+      if (page.isClosed() || t.revision !== revision) h.cancel();
+      else h.setPage(page);
+    };
+    prepare().catch(() => { if (current()) h.cancel(); });
+  }
+
+  // A tab closed (by the page, tabs close, or a crash). The last one ends the session; the selected one hands the
+  // selection to the tab that opened it, else to the newest.
+  tabGone(s, page) {
+    if (s.disposed || s.retiring === page) return;
+    const t = s.tabs.of(page);
+    if (!t) return;
+    const selected = s.page === page;
+    s.tabs.remove(t);
+    if (!s.tabs.count) { this.dispose(s, 'page-closed'); return; }
+    let next = null;
+    if (selected) {
+      next = s.tabs.byId(t.opener) ?? s.tabs.open.at(-1);
+      this.selectTab(s, next);
+    }
+    s.tabs.notice({ event: 'tab_closed', url: t.url, ...(next ? { selected: next } : {}) });
+  }
+
+  // The pages of the session that can be looked into now (a tab showing a dialog cannot).
+  idlePages(s) { return s.tabs ? s.tabs.idlePages() : [s.page]; }
 
   // After a call ran out of time, before the session's next operation may run: what the call started must have
   // stopped (settled), or its tab must be gone. A page that still answers keeps it up to SETTLE_MS; then, or at once
@@ -343,13 +457,22 @@ export class SessionManager {
     if (s.disposed) return drop('closed while replacing the page');
     if (!stopped) return drop(`${call.name} did not stop after its tab was closed`);
     if (lost || page.isClosed()) return drop('the new tab went away before it was used');
+    // The stuck tab closed itself before it was retired, and the session went on with another tab: the new one is
+    // not needed.
+    if (s.tabs && !s.tabs.of(old)) { await bounded(page.close()); return s.disposed ? 'closed' : 'replaced'; }
     s.page = page;
+    s.tabs?.replace(s.tabs.of(old), page);
     this.watchPage(s, page);
     if (page.isClosed()) { await this.dispose(s, 'page-closed'); return 'closed'; }
     s.navs.length = 0; s.ctxErrors.length = 0; s.wallSeen = null;
-    // Popups opened meanwhile beyond the cap (the replacement was let through) are closed, newest first.
-    const extra = s.ctx.pages().filter((p) => p !== page && p !== old && !p.isClosed());
-    while (extra.length > this.cfg.maxPagesPerSession - 1) extra.pop().close().catch(() => {});
+    if (s.tabs) {
+      // Pages opened while the tab was being replaced were not taken in as tabs: closed.
+      for (const p of s.ctx.pages()) if (p !== page && !s.tabs.of(p) && !p.isClosed()) p.close().catch(() => {});
+    } else {
+      // Popups opened meanwhile beyond the cap (the replacement was let through) are closed, newest first.
+      const extra = s.ctx.pages().filter((p) => p !== page && p !== old && !p.isClosed());
+      while (extra.length > this.cfg.maxPagesPerSession - 1) extra.pop().close().catch(() => {});
+    }
     console.error(`bosun: session ${s.id} (${s.engine}): replaced the tab after ${call.name} ran out of time`);
     return 'replaced';
   }
@@ -425,7 +548,9 @@ export class SessionManager {
   // discarded if a handoff began while it ran.
   // Inside a tool call with a deadline (deadline.mjs), the operation is cut off before it runs out, the page is
   // checked (recover), and only then does the queue move on.
-  async run(owner, id, fn) {
+  // dialogOk: the operation does not look into the page (tabs select/close), so a dialog open on the selected tab
+  // does not refuse it.
+  async run(owner, id, fn, { dialogOk = false } = {}) {
     const s = this.get(owner, id);
     if (s.handoff) throw new Error(HANDOFF_ACTIVE);
     const call = currentCall();
@@ -433,6 +558,13 @@ export class SessionManager {
     return s.queue.run(async () => {
       if (s.disposed) throw new Error(`session ${id} was closed (${s.closeReason})`);
       if (s.handoff) throw new Error(HANDOFF_ACTIVE);
+      // An earlier operation that a dialog interrupted (tools.mjs) finishes once the dialog is answered (or stops at
+      // its next step: its call is over); the next one starts after it, never alongside.
+      await this.settleStale(s, dialogOk);
+      // A page with a dialog open evaluates nothing until the dialog is answered: refused at once, not left hanging.
+      const cur = s.tabs?.current;
+      if (!dialogOk && cur?.dialog) throw dialogOpenError(s.tabs, cur, cur.dialog);
+      if (!dialogOk && cur?.answering) throw new Error('the browser is still answering a dialog on this tab');
       // Too little of its time left to run and still check the page: not run at all.
       if (call && (call.expired || Date.now() >= call.at - call.reserveMs)) throw new Error(timeoutMessage(call, 'queued'));
       // A macro step's check that the page is still where the macro may act (macros.mjs), at the moment it would.
@@ -476,6 +608,34 @@ export class SessionManager {
     throw new Error(timeoutMessage(call, state));
   }
 
+  // The operation a dialog interrupted (s.stale) has finished, or a coded error says it has not.
+  async settleStale(s, dialogOk = false) {
+    if (!s.stale) return;
+    const st = s.stale;
+    const [dt, dx] = dialogOk ? [] : s.tabs?.pendingDialog() ?? [];
+    if (dx) throw dialogOpenError(s.tabs, dt, dx); // it waits on that dialog
+    if (await Promise.race([st.then(() => true), sleep(dialogOk ? 0 : 5000).then(() => false)])) { if (s.stale === st) s.stale = null; return; }
+    if (dialogOk) return; // tabs select/close: no need to wait
+    const [t2, d] = s.tabs?.pendingDialog() ?? [];
+    if (d) throw dialogOpenError(s.tabs, t2, d);
+    throw Object.assign(new Error('the action a dialog interrupted is still finishing on the page; try again in a moment'), { code: 'BUSY' });
+  }
+
+  // Scrub every page before displaying its pixels. A failed scan or a value that reappears refuses the view.
+  async scrubHandoffPages(pages, guarded) {
+    if (!guarded.length) return;
+    const scrub = (v) => Promise.race([
+      Promise.all(pages.map((p) => scrubValue(p, v))).then((hits) => hits.flat(2).length, () => -1),
+      sleep(5000).then(() => -1),
+    ]);
+    for (const v of guarded) if (await scrub(v) < 0) throw new Error('could not take the store-filled secret out of the page before the handoff; navigate away from the page (or close the session) and ask again');
+    await sleep(300);
+    for (const v of guarded) if (await scrub(v) !== 0) {
+      await scrub(v);
+      throw new Error('the page put the store-filled secret back after it was taken out; no handoff on this page: navigate away from it (or close the session) and ask again');
+    }
+  }
+
   // Starts (or returns the active) handoff. Queues behind in-flight operations, so nothing the agent started can
   // observe the page once the human has it.
   async requestHuman(owner, id, reason) {
@@ -485,18 +645,26 @@ export class SessionManager {
     return s.queue.run(async () => {
       if (s.disposed) throw new Error(`session ${id} was closed (${s.closeReason})`);
       if (s.handoff) return s.handoff;
+      // Nothing the agent started may still act on the page, and no tab may wait on a dialog (the live view does not
+      // show dialogs, and a tab with one open cannot be scrubbed).
+      await this.settleStale(s);
+      const assertQuiet = () => {
+        const open = s.tabs?.open.find((t) => t.dialog || t.answering);
+        if (open) throw new Error('a dialog is open or closing in this session: answer it with handle_dialog and wait before a human takes over');
+        if (s.disposed) throw new Error('the session closed before the handoff');
+      };
+      assertQuiet();
+      if (s.hasShortStoreSecret) throw new Error('handoff is unavailable in this session after using a short store secret');
       s.gen++;
-      await notePasswords(s.page).catch(() => {});
-      // What a secret store put into this page is taken out of it before a person sees it: the live view shows
-      // pixels, and a viewer could switch a password field to plain text. No handoff if that cannot be done.
-      // A page that renders the value back (its own state still holds it) is scrubbed again; if it is back after
-      // that, the handoff is refused.
+      const tabs = s.tabs?.open.map((t) => ({ t, page: t.page, revision: t.revision })) ?? [];
+      const pages = s.tabs ? tabs.map(({ page }) => page) : [s.page];
+      await Promise.race([Promise.all(pages.map((p) => notePasswords(p).catch(() => {}))), sleep(5000)]);
       const guarded = this.guard?.values(s.id) ?? [];
-      const scrub = (v) => Promise.race([scrubValue(s.page, v).then((hits) => hits.flat().length, () => -1), sleep(5000).then(() => -1)]);
-      for (const v of guarded) if ((await scrub(v)) < 0) throw new Error('could not take the store-filled secret out of the page before the handoff; navigate away from the page (or close the session) and ask again');
-      if (guarded.length) {
-        await sleep(300);
-        for (const v of guarded) if ((await scrub(v)) !== 0) { await scrub(v); throw new Error('the page put the store-filled secret back after it was taken out; no handoff on this page: navigate away from it (or close the session) and ask again'); }
+      await this.scrubHandoffPages(pages, guarded);
+      assertQuiet();
+      if (s.tabs && (s.tabs.count !== tabs.length || tabs.some(({ t, page, revision }) =>
+        !s.tabs.open.includes(t) || t.page !== page || t.revision !== revision))) {
+        throw new Error('the tabs changed during handoff preparation; try again');
       }
       const h = this.live.start(s.page, reason, { ttlMs: this.cfg.handoffTtlMs, driver: s.cdp ? 'cdp' : 'playwright' });
       s.handoff = h;
@@ -505,9 +673,11 @@ export class SessionManager {
       // While the human works, keep noting password inputs (new pages, new fields) before they can be revealed.
       const poll = setInterval(() => {
         if (s.disposed) return;
-        notePasswords(s.page).catch(() => {});
-        // A value a secret store filled stays out of the page while the human has it (a re-render may bring it back).
-        for (const v of this.guard?.values(s.id) ?? []) scrubValue(s.page, v).catch(() => {});
+        for (const p of this.idlePages(s)) {
+          notePasswords(p).catch(() => {});
+          // A value a secret store filled stays out of the page while the human has it (a re-render may bring it back).
+          for (const v of this.guard?.values(s.id) ?? []) scrubValue(p, v).catch(() => {});
+        }
       }, NOTE_POLL_MS);
       poll.unref();
       h.wait.finally(() => clearInterval(poll));
@@ -519,9 +689,12 @@ export class SessionManager {
         // Give up / timeout / cancel may leave half-typed credentials in the form: clear them before the agent
         // resumes. If that fails or hangs, the session is closed rather than handed back with them in it.
         if (status !== 'human-done' && !s.disposed) {
-          const cleared = await Promise.race([clearSensitive(s.page).then(() => true, () => false), sleep(5000).then(() => false)]);
-          if (!cleared) throw new Error('could not clear credential fields');
+          const pages = s.tabs?.pages() ?? [s.page];
+          const cleared = await Promise.race([Promise.all(pages.map((p) => clearSensitive(p))).then(() => true, () => false), sleep(5000).then(() => false)]);
+          if (!cleared || (s.tabs && s.tabs.pages().some((p) => !pages.includes(p)))) throw new Error('could not clear credential fields');
         }
+        // What the person typed stays masked in a dialog the page opens later (tabs.mjs refresh).
+        if (s.tabs && !s.disposed) await Promise.all(s.tabs.open.map((t) => s.tabs.refresh(t)));
         end(status);
         return status;
       }).catch(async () => {
@@ -580,6 +753,7 @@ export class SessionManager {
     s.closeReason = reason;
     this.sessions.delete(s.id);
     this.guard?.drop(s.id);
+    s.tabs?.close();
     this.closed.set(s.id, { owner: s.owner, reason });
     if (this.closed.size > 200) this.closed.delete(this.closed.keys().next().value);
     if (s.handoff) s.handoff.cancel();

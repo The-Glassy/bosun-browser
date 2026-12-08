@@ -34,7 +34,10 @@ const SETTLE_MS = 5000; // click waits this long for a download it started to fi
 const GET_IDLE_MS = 60_000; // a GET whose client reads nothing for this long is dropped
 const GET_MAX_MS = 60 * 60_000; // and none may take longer than an hour
 const ID_RE = /^d[0-9a-f]{16}$/;
-const PROTECTED_DOWNLOAD = 'browser downloads are unavailable in a session that handled a recipe or store secret';
+const PROTECTED_DOWNLOAD = 'page exports (downloads, PDFs) are unavailable in a session that used a secret recipe or a store save target';
+export function assertPageExport(s) {
+  if (s.blockPageExports) throw Object.assign(new Error(PROTECTED_DOWNLOAD), { code: 'SECRET_EXPORT_BLOCKED' });
+}
 
 const MIME = {
   txt: 'text/plain', srt: 'application/x-subrip', vtt: 'text/vtt', csv: 'text/csv', tsv: 'text/tab-separated-values', md: 'text/markdown',
@@ -132,13 +135,14 @@ export class Downloads extends EventEmitter {
   }
 
   async onDownload(s, d) {
-    if (s.blockBrowserDownloads) return this.refuse(this.track(s, d, null), d, PROTECTED_DOWNLOAD);
+    if (s.blockPageExports) return this.refuse(this.track(s, d, null), d, PROTECTED_DOWNLOAD);
     const url = d.url();
     if (!s.dlDir) { // the context refuses it anyway (acceptDownloads false); this records why
       return this.refuse(this.track(s, d, url), null, 'downloads are off for this token (it is not in BROWSER_TENANT_DOWNLOAD_ALLOW)');
     }
     const f = this.track(s, d, url);
     const top = await topUrl(d.page()).catch(() => null);
+    if (s.blockPageExports) return this.refuseProtected(f, d);
     f.page = hostOf(top);
     return this.keep(s, d, url, f, top);
   }
@@ -161,7 +165,7 @@ export class Downloads extends EventEmitter {
   }
 
   async keep(s, d, url, f, top) {
-    if (s.blockBrowserDownloads) return this.refuse(f, d, PROTECTED_DOWNLOAD);
+    if (s.blockPageExports) return this.refuseProtected(f, d);
     const allow = this.allowFor(s.tenant) || [];
     if (allowsUrl(allow, url)) f.by = 'url';
     else if (top && allowsUrl(allow, top)) f.by = 'page';
@@ -185,7 +189,7 @@ export class Downloads extends EventEmitter {
       if (busy || over || f.state !== 'downloading') return;
       busy = true;
       try {
-        if (s.blockBrowserDownloads) { await d.cancel().catch(() => {}); return; }
+        if (s.blockPageExports) { await d.cancel().catch(() => {}); return; }
         f.size = await measure();
         over = this.overLimit(f);
         if (over) await d.cancel().catch(() => {});
@@ -196,7 +200,7 @@ export class Downloads extends EventEmitter {
     let failure;
     try { failure = await d.failure(); } catch (e) { failure = String(e?.message || e); } finally { clearInterval(timer); f.check = null; }
     while (busy) await sleep(10); // a check still running when the download ended
-    if (s.blockBrowserDownloads) return this.refuse(f, d, PROTECTED_DOWNLOAD);
+    if (s.blockPageExports) return this.refuseProtected(f, d);
     if (over) return this.refuse(f, d, over);
     if (failure) return this.fail(f, d, s.disposed ? `session closed (${s.closeReason})` : failure);
     let src;
@@ -214,7 +218,7 @@ export class Downloads extends EventEmitter {
       await fs.promises.rm(f.dir, { recursive: true, force: true }).catch(() => {});
       return this.fail(f, d, s.disposed ? `session closed (${s.closeReason})` : `could not keep the file (${e.code || e.message})`);
     }
-    if (this.closed || s.blockBrowserDownloads || f.state !== 'downloading') return this.remove(f);
+    if (this.closed || s.blockPageExports || f.state !== 'downloading') return this.remove(f);
     f.state = 'ready';
     f.expiresAt = Date.now() + this.cfg.downloadTtlMs;
     this.settle(f);
@@ -253,6 +257,48 @@ export class Downloads extends EventEmitter {
     f.expiresAt = Date.now() + SAVED_SECRET_TTL_MS;
     f.expiryTimer = setTimeout(() => { if (!f.sending) this.remove(f); }, SAVED_SECRET_TTL_MS).unref();
     return f;
+  }
+
+  // A file Bosun made of a page (pdf_save): kept like a finished download of the session (same TTL, quota, limit
+  // and download_get), reported by pdf_save itself (not again by download_wait), and listed in downloads.
+  async saveFile(s, name, content, { mime = 'application/octet-stream', source = 'bosun', page = null } = {}) {
+    assertPageExport(s);
+    if (policyOf(this.cfg, s.tenant) === 'ephemeral') throw new Error(NOT_ALLOWED);
+    if (this.closed) throw new Error('service is shutting down');
+    if (this.count(s.tenant) >= FILES_PER_TENANT) throw new Error(`this token holds ${FILES_PER_TENANT} downloads already; fetch them or let them expire`);
+    const id = `d${crypto.randomBytes(8).toString('hex')}`;
+    const f = {
+      id, tenant: s.tenant, session: s.id, seq: ++this.seq, state: 'downloading', name: safeName(name), source, page, by: source, size: content.length,
+      reason: null, startedAt: Date.now(), delivered: true, dir: path.join(this.root, s.tenant, id), file: null, secret: null, urlExpiresAt: 0,
+      expiresAt: Date.now() + this.cfg.downloadTtlMs, sending: false, abs: null, cleaning: false, leftover: false, mime,
+      made: true, // Bosun made it (not a page's download): fetched also by a token without BROWSER_TENANT_DOWNLOAD_ALLOW
+    };
+    f.file = path.join(f.dir, f.name);
+    const over = this.overLimit(f) ?? (this.used(s.tenant) + f.size > this.cfg.downloadQuotaBytes ? `download quota of this token used up (${mb(this.cfg.downloadQuotaBytes)}, DOWNLOAD_TENANT_QUOTA_BYTES; fetch or let the kept files expire)` : null);
+    if (over) throw new Error(over);
+    this.files.set(id, f);
+    try {
+      await fs.promises.mkdir(f.dir, { recursive: true, mode: 0o700 });
+      await fs.promises.writeFile(f.file, content, { mode: 0o600, flag: 'wx' });
+    } catch {
+      await this.remove(f);
+      throw new Error('could not keep the file');
+    }
+    if (this.closed || s.blockPageExports) {
+      await this.remove(f);
+      assertPageExport(s);
+      throw new Error('service is shutting down');
+    }
+    f.state = 'ready';
+    this.settle(f);
+    return f;
+  }
+
+  refuseProtected(f, d) {
+    f.name = 'download';
+    f.source = 'protected session';
+    f.page = null;
+    return this.refuse(f, d, PROTECTED_DOWNLOAD);
   }
 
   // d: null when the browser refused the download itself (nothing to cancel).
@@ -308,7 +354,7 @@ export class Downloads extends EventEmitter {
   // What the agent sees of a download.
   info(f) {
     const base = { download_id: f.id, state: f.state, filename: f.name, source_host: f.source, page_host: f.page };
-    if (f.state === 'ready') return { ...base, size: f.size, mime: f.mime, allowed_by: f.by === 'url' ? 'download host' : 'page origin', expires_in_min: Math.max(0, Math.round((f.expiresAt - Date.now()) / 60000)), next: `download_get { download_id: "${f.id}" }` };
+    if (f.state === 'ready') return { ...base, size: f.size, mime: f.mime, allowed_by: f.by === 'url' ? 'download host' : f.by === 'page' ? 'page origin' : f.by, expires_in_min: Math.max(0, Math.round((f.expiresAt - Date.now()) / 60000)), next: `download_get { download_id: "${f.id}" }` };
     if (f.state === 'downloading') return { ...base, bytes_so_far: f.size, next: 'call download_wait' };
     return { ...base, reason: f.reason };
   }
@@ -455,7 +501,7 @@ export class Downloads extends EventEmitter {
     if (f.savedSecret) {
       if (secret === null || policyOf(this.cfg, f.tenant) === 'ephemeral') { reply(403, { error: 'a saved secret needs the one-time URL from download_get' }); return true; }
       if (driverLogsValues()) { reply(503, { error: DRIVER_LOGS_REFUSED }); return true; }
-    } else if (!this.allowFor(f.tenant)) { reply(403, { error: 'downloads are not allowed for this token' }); return true; }
+    } else if (!this.allowFor(f.tenant) && !f.made) { reply(403, { error: 'downloads are not allowed for this token' }); return true; }
     if ([...this.files.values()].filter((x) => x.tenant === f.tenant && x.sending).length >= GETS_PER_TENANT) {
       reply(429, { error: `too many downloads being fetched at once (${GETS_PER_TENANT} per token); retry this URL in a moment` });
       return true;

@@ -217,7 +217,7 @@ test('BA-SEC-01: recipe sessions refuse browser exports and ordinary sessions ca
   const { downloads: [refused] } = await clickGo(client, session);
   assert.equal(refused.state, 'refused');
   assert.equal(refused.filename, 'download');
-  assert.match(refused.reason, /handled a recipe or store secret/);
+  assert.match(refused.reason, /used a secret recipe or a store save target/);
   assert.equal((await client.call('download_get', { download_id: refused.download_id })).isError, true);
   const mcpHttp = svc.wsUrl.replace(/^ws:/, 'http:');
   assert.equal((await get(`${mcpHttp}/download/${refused.download_id}`, { authorization: `Bearer ${TOKEN}` })).status, 404);
@@ -245,7 +245,7 @@ test('BA-SEC-01: a download still in flight at the protection boundary is discar
   };
   const running = svc.downloads.onDownload(session, download);
   await until(() => svc.downloads.list('alice', session.id)[0]?.check);
-  session.blockBrowserDownloads = true;
+  session.blockPageExports = true;
   finish(null);
   await running;
 

@@ -263,7 +263,7 @@ test('secret_fill: the value goes from the store into the recipe\'s field and ne
     assert.equal(fs.readFileSync(file, 'utf8'), NEW_TOKEN);
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
     assert.equal(svc.downloads.files.size, 0);
-    assert.equal(svc.manager.sessions.get(s2).blockBrowserDownloads, true, 'save targets protect subsequent browser downloads');
+    assert.equal(svc.manager.sessions.get(s2).blockPageExports, true, 'save targets protect subsequent browser downloads and PDFs');
     const again = await call(c, 'secret_save', { session: s2, selector: '#new-token', store_target: 'generated', store_key: 'pat' });
     assert.ok(again.isError && /the entry exists/.test(again.text));
     assert.match((await call(c, 'read', { session: s2, mode: 'text' })).text, /Your new token:\s*\[masked\]/, 'after: masked');
