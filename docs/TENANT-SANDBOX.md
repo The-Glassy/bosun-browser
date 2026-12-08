@@ -82,6 +82,12 @@ The speech provider key (`ELEVENLABS_API_KEY`) is the installation's and is pass
 meetings enabled, because the worker talks to the provider itself. Treat it as shared between tenants, or switch
 meetings off (`FEATURES_MEETINGS=0`); a worker then does not receive it.
 
+The same holds for `OPENROUTER_API_KEY` (the live transcript through OpenRouter): every worker of a tenant that can
+join meetings receives the key and a relay to the OpenRouter host. There is no per-tenant list for it, and a tenant
+that `ELEVENLABS_TENANTS` denies ElevenLabs gets its live transcript through OpenRouter instead. Workers of
+read-only (`ephemeral`) tenants, which have no meeting tools, and workers with meetings off receive neither. An
+OpenRouter key can pay for any model, so give Bosun a key of its own with a spending limit.
+
 ## Move existing state
 
 Stop Bosun before migrating. Run the command as the service user and point it to the service's actual

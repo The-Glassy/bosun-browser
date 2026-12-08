@@ -1,13 +1,14 @@
 // Live transcript and speaking, through MCP, against the Meet and Zoom stand-ins (fakemeet.mjs, fakezoom.mjs), a fake
 // audio backend (its capture plays what the test queues, its player "plays" files) and a local ElevenLabs/Supertonic
-// stand-in (fakeelevenlabs.mjs): the transcript starts only after the announcement (which then says so), its text
-// arrives as bosun:meeting-transcript events and meeting_transcript, an opt-out stops recording and transcript at
-// once, the daily cap and a missing key are refused up front; meeting_speak unmutes, plays, mutes again, can be
-// cut off or interrupted, uses Supertonic, ElevenLabs or an uploaded file; meeting_mute and meeting_raise_hand on Meet
-// and Zoom. The real audio path (PulseAudio, the browser's microphone) is in meeting-voice.test.mjs (Linux).
+// stand-in (fakeelevenlabs.mjs) or an OpenRouter one: the transcript starts only after the announcement (which then
+// says so), its text arrives as bosun:meeting-transcript events and meeting_transcript, an opt-out stops recording and
+// transcript at once, the daily cap and a missing key are refused up front; meeting_speak unmutes, plays, mutes again,
+// can be cut off or interrupted, uses Supertonic, ElevenLabs or an uploaded file; meeting_mute and meeting_raise_hand
+// on Meet and Zoom. The real audio path (PulseAudio, the browser's microphone) is in meeting-voice.test.mjs (Linux).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { z } from 'zod';
 import { startBosun, connect, until, sleep, ENGINE, TOKEN_B } from './helpers.mjs';
@@ -203,7 +204,7 @@ test('live transcript refused up front: no ElevenLabs key, or the daily minutes 
   await withService(async (svc) => {
     const c = await connect(svc);
     const { url } = fake.newRoom();
-    assert.match((await c.call('meeting_join', { url, live_transcript: true })).text, /live_transcript needs ElevenLabs \(ELEVENLABS_API_KEY/);
+    assert.match((await c.call('meeting_join', { url, live_transcript: true })).text, /live_transcript needs ElevenLabs or OpenRouter \(neither ELEVENLABS_API_KEY nor OPENROUTER_API_KEY/);
     const { id } = await admitted(c, { live: false });
     assert.match((await c.call('meeting_transcript', { meeting_id: id })).text, /has no live transcript/);
     assert.equal((await status(c, id)).live_transcript, undefined);
@@ -232,6 +233,52 @@ test('the daily cap reached during a meeting stops the stream with an event; the
     assert.equal(audio.captures[0].stopped, true);
     await c.close();
   }, { env: { LIVE_TRANSCRIPT_DAILY_MIN: '1' } });
+});
+
+test('live transcript through OpenRouter: a request per stretch of speech, finals only, the same events; status says so', async () => {
+  const requests = [];
+  const or = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', () => {
+      requests.push({ url: req.url, auth: req.headers.authorization, json: JSON.parse(body) });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ text: `Hello Misha, segment ${requests.length}.`, language: 'eng' }));
+    });
+  });
+  await new Promise((ok) => or.listen(0, '127.0.0.1', ok));
+  const KEY = 'or-test-key-0123456789';
+  try {
+    await withService(async (svc, ev, audio) => {
+      const c = await host(svc);
+      const { id } = await admitted(c);
+      // A moment of quiet first: the level detector measures speech against it (a steady tone from the first moment is hum).
+      audio.say(Buffer.concat([Buffer.alloc(32000), tonePcm(1.5)]));
+      await until(() => c.pushes.some((p) => p.tags.includes('bosun:meeting-transcript')), 15_000);
+      const pushes = c.pushes.filter((p) => p.tags.includes('bosun:meeting-transcript'));
+      assert.equal(pushes.length, 1);
+      assert.equal(pushes[0].origin.final, true);
+      assert.equal(pushes[0].origin.seq, 1);
+      assert.equal(pushes[0].origin.text, 'Hello Misha, segment 1.');
+      assert.equal(pushes[0].origin.lang, 'en');
+      assert.deepEqual(pushes[0].tags, ['bosun:meeting-transcript', `bosun:meeting=${id}`, 'bosun:platform=meet']);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].url, '/api/v1/audio/transcriptions');
+      assert.equal(requests[0].auth, `Bearer ${KEY}`);
+      assert.equal(requests[0].json.model, 'elevenlabs/scribe-v2');
+      assert.equal(requests[0].json.provider.zdr, true);
+      const s = (await status(c, id)).live_transcript;
+      assert.equal(s.backend, 'openrouter');
+      assert.equal(s.zero_retention, true);
+      assert.equal(s.segments, 1);
+      assert.deepEqual((await c.call('meeting_transcript', { meeting_id: id })).json().segments.map((x) => x.text), ['Hello Misha, segment 1.']);
+      await c.call('meeting_leave', { meeting_id: id });
+      await until(() => ev.ended.length === 1);
+      assert.equal(audio.captures[0].stopped, true);
+      assert.equal((await status(c, id)).live_transcript.state, 'stopped');
+      await c.close();
+    }, { el: false, env: { OPENROUTER_API_KEY: KEY, OPENROUTER_BASE_URL: `http://127.0.0.1:${or.address().port}` } });
+  } finally { or.closeAllConnections(); await new Promise((ok) => or.close(ok)); }
 });
 
 test('meeting_speak: refused before admission; unmutes, plays the synthesized text, mutes again; wait, events, durations', async () => {

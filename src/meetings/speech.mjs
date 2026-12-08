@@ -58,7 +58,7 @@ export function takeSentences(buf) {
 }
 
 // A response body, read up to max bytes: more is cut off (cut: true) and the rest of the body is not read.
-async function readUpTo(r, max) {
+export async function readUpTo(r, max) {
   const parts = [];
   let n = 0;
   const reader = r.body?.getReader();

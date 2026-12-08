@@ -163,11 +163,16 @@ for host requirements, egress, and the `bosun migrate-data` command.
 | `MEETING_ALONE_LEAVE_SEC` | `30` | seconds alone after everyone else has left (5–3600) |
 | `MEETING_FIRST_JOINER_WAIT_SEC` | `120` | seconds alone waiting for the first participant (5–3600) |
 | `MEETING_TURN_MAX_REOPENS` | `3` | maximum reopens of one live transcript turn (0–32, 0 disables reopening). Tenant override `turn_max_reopens` |
-| `ELEVENLABS_API_KEY` | – | ElevenLabs key: the live meeting transcript (`meeting_join` `live_transcript`) and the `elevenlabs` voice of `meeting_speak`; unset: both refused. Kept in the service only (removed from its environment at start) |
+| `ELEVENLABS_API_KEY` | – | ElevenLabs key: the live meeting transcript (`meeting_join` `live_transcript`) and the `elevenlabs` voice of `meeting_speak`; unset: the voice is refused, and the live transcript too unless `OPENROUTER_API_KEY` is set. Kept in the service only (removed from its environment at start) |
 | `ELEVENLABS_TENANTS` | unset (all tenants) | Comma-separated tenant IDs allowed to use the installation key. An explicitly empty value allows none by default. See [ElevenLabs access per tenant](#elevenlabs-access-per-tenant). |
 | `ELEVENLABS_TENANT_OVERRIDES` | unset | Operator-only tenant settings, e.g. `glassy=1,junga=0`. Each explicit `0` or `1` takes precedence over `ELEVENLABS_TENANTS` for that tenant. |
 | `ELEVENLABS_BASE_URL` | `https://api.elevenlabs.io` | another ElevenLabs API host (`https://*.elevenlabs.io`, e.g. `https://api.eu.residency.elevenlabs.io`); nothing else gets the key (http on loopback is accepted, for tests) |
 | `ELEVENLABS_VOICE` | `EXAVITQu4vr4xnSDxMaL` ("Sarah") | fallback ElevenLabs voice id for `meeting_speak` with `backend: "elevenlabs"` (a tenant's speech setting wins) |
+| `OPENROUTER_API_KEY` | – | OpenRouter key: the live meeting transcript through OpenRouter's speech-to-text endpoint instead of ElevenLabs' realtime socket (see *Live transcript through OpenRouter*). Kept in the service only (removed from its environment at start) |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai` | another OpenRouter host (`https://*.openrouter.ai`); nothing else gets the key (http on loopback is accepted, for tests) |
+| `OPENROUTER_STT_MODEL` | `elevenlabs/scribe-v2` | the OpenRouter speech-to-text model of the live transcript |
+| `OPENROUTER_STT_ZDR` | `1` | `0`: do not ask OpenRouter for zero data retention (`provider.zdr`); with it on, a model with no zero-retention endpoint stops the transcript (HTTP 404) |
+| `LIVE_TRANSCRIPT_BACKEND` | – | `elevenlabs` or `openrouter`: which one the live transcript uses (its key must be set); unset: ElevenLabs when `ELEVENLABS_API_KEY` is set, else OpenRouter when `OPENROUTER_API_KEY` is |
 | `ELEVENLABS_TTS_MODEL` | `eleven_v4_turbo` | fallback ElevenLabs text-to-speech model for `meeting_speak` (`[a-z0-9_]`, 3–60 characters), e.g. `eleven_flash_v2_5` |
 | `LIVE_TRANSCRIPT_DAILY_MIN` | 180 | minutes of live transcript per tenant and local day (`TZ`); at the cap the stream stops (`bosun:meeting-transcript-stopped`, `daily-cap`) |
 | `LIVE_TRANSCRIPT_VAD_SILENCE_S` | 0.5 | fallback for the pause (seconds, 0.2–3) that ends a live transcript segment (`vad_silence_s`) |
@@ -968,8 +973,8 @@ cannot open it, so fetch it with `recording_get`.
 **Mode 2, participant.** `meeting_join { url, live_transcript: true }` and the speaking tools: the agent hears the
 call as text while people speak, and can speak, mute and unmute, raise a hand, answer on the meeting channel and speak
 speculatively (see [Live transcript and speaking](#live-transcript-and-speaking)). It needs
-`ELEVENLABS_API_KEY` for the live transcript (Scribe realtime); the Supertonic voice speaks without the key, only the
-live transcript does not work without it. When to speak is always the agent's call: Bosun only provides the
+`ELEVENLABS_API_KEY` (Scribe realtime) or `OPENROUTER_API_KEY` for the live transcript; the Supertonic voice
+speaks without a key, only the live transcript does not work without one. When to speak is always the agent's call: Bosun only provides the
 mechanism. The recording is made in this mode too.
 
 | Tool | Mode 1 (notetaker) | Mode 2 (participant) |
@@ -978,7 +983,7 @@ mechanism. The recording is made in this mode too.
 | `meeting_status`, `meeting_chat_read`, `meeting_chat_send` | yes | yes |
 | `meeting_stop_recording`, `meeting_leave`, `meeting_recording_delete` | yes | yes |
 | **`recording_get`** | **yes: how the agent gets the audio** | yes |
-| `meeting_transcript`, the `bosun:meeting-transcript` events | no (needs a live transcript) | yes, needs `ELEVENLABS_API_KEY` |
+| `meeting_transcript`, the `bosun:meeting-transcript` events | no (needs a live transcript) | yes, needs `ELEVENLABS_API_KEY` or `OPENROUTER_API_KEY` |
 | `meeting_speak`, `meeting_stop_speaking`, `meeting_mute`, `meeting_raise_hand` | not used (the microphone stays muted) | yes (`meeting_speak` with the Supertonic voice needs no key; the ElevenLabs voice does) |
 | `speech_settings_get` / `speech_settings_set`, the meeting channel, speculative speech | not used | yes |
 
@@ -1092,7 +1097,8 @@ meeting_stop_speaking({ "meeting_id": "…" })   meeting_mute({ "meeting_id": "�
    custom wording and explain how participants can object.
 5. While in the call:
    - Every chat message from someone else is pushed to the agent as `bosun:meeting-chat`, with `meeting_id`,
-     `sender` and `text`. `meeting_chat_read` returns them too.
+     `sender`, `text` and `addressed` (whether it names the agent, as on [finals](#group-calls)); an addressed one
+     is also tagged `bosun:addressed` and `chat:addressed`. `meeting_chat_read` returns them too.
    - Bosun leaves when the meeting ends, when it is removed, or when it has been alone long enough.
      `first_joiner_wait_sec` defaults to **120 s** alone if nobody else has joined.
      `alone_leave_sec` defaults to **30 s** once everyone else has left. Both timers take whole seconds from 5 to 3600.
@@ -1300,7 +1306,8 @@ and `elevenlabs_*` settings. The operator controls access independently of speec
 
 ### Live transcript and speaking
 
-**Live transcript** (`meeting_join { live_transcript: true }`, off by default and requires `ELEVENLABS_API_KEY` and tenant access):
+**Live transcript** (`meeting_join { live_transcript: true }`, off by default; needs `ELEVENLABS_API_KEY` and tenant
+access, or `OPENROUTER_API_KEY`: see *Live transcript through OpenRouter* below for what differs):
 - **What it is:** the meeting audio Bosun records is also read by a second ffmpeg as raw PCM (16 kHz mono) and
   streamed to **ElevenLabs Scribe v2 Realtime**: `wss://api.elevenlabs.io/v1/speech-to-text/realtime`, model
   `scribe_v2_realtime`, `audio_format=pcm_16000`, `commit_strategy=vad` (a pause of `vad_silence_s` ends a segment:
@@ -1348,8 +1355,42 @@ and `elevenlabs_*` settings. The operator controls access independently of speec
 - **Drops:** a dropped connection is opened again (with growing pauses, 8 tries in a row at most); up to 20 s of
   audio meanwhile is kept and sent once it's back, with the last words as context. A wrong key, a used-up quota or
   unaccepted terms stop it (`reason: error`).
-- `meeting_status` → `live_transcript { state, zero_retention, segments, streamed_min, today_min, daily_cap_min,
-  final_lag_s }`.
+- `meeting_status` → `live_transcript { state, backend, zero_retention, segments, streamed_min, today_min,
+  daily_cap_min, final_lag_s }`.
+
+**Live transcript through OpenRouter** (`OPENROUTER_API_KEY`; chosen when `ELEVENLABS_API_KEY` is not set, or with
+`LIVE_TRANSCRIPT_BACKEND=openrouter`). Same events, `meeting_transcript`, consent, cap and opt-out as above; what
+differs:
+- **How:** the same 16 kHz mono PCM is cut into segments by Bosun itself: a 20 ms frame counts as speech when its
+  level (after an 80 Hz high-pass) is about 10 dB over the noise floor (the quietest moment of the last 5 s) and over
+  about -42 dBFS, so steady hum or music is not sent. A pause of `vad_silence_s` ends a segment; one that reaches 15 s
+  is cut at its quietest moment in the last 2 s, so a long monologue still comes in pieces. A segment with less than
+  0.3 s of speech is never sent (no silence is paid for, and no text is made up from it). Each segment is POSTed as a
+  WAV file (base64 in JSON) to `https://openrouter.ai/api/v1/audio/transcriptions`, model `OPENROUTER_STT_MODEL`
+  (`elevenlabs/scribe-v2`), with word times and language asked for (`verbose_json`; a model that refuses it is asked
+  again without, and `meeting_status` says so in `warnings`).
+- **No partials:** only finals, one per segment (`transcript_partials` changes nothing). Up to 3 requests run at once;
+  finals always come in the order the segments were said. The language is detected per segment: a segment in which
+  someone switches language gets one `lang`.
+- **Latency:** measured with `elevenlabs/scribe-v2` on English and Ukrainian sentences fed in real time
+  (2026-11-27, `vad_silence_s` 0.5): a final 1.2–1.4 s after the speaker stops (the request itself 0.65–0.8 s).
+  `meeting_status` → `live_transcript.request_s` shows the request times of this meeting.
+- **Retention:** Bosun asks OpenRouter for zero data retention (`provider: {zdr: true, data_collection: "deny"}`):
+  OpenRouter then routes only to endpoints it lists as retaining nothing, and refuses the request (HTTP 404, which
+  stops the transcript with the reason) when the model has none. `elevenlabs/scribe-v2` is accepted with it;
+  `openai/whisper-1` is refused (checked 2026-11-27). `zero_retention` in `meeting_status` is `true` once a request was
+  answered with it on (it reflects OpenRouter's routing promise, not a confirmation from the provider);
+  `OPENROUTER_STT_ZDR=0` turns the preference off (`false`).
+- **Errors:** 429, 408, 5xx and failed connections are tried again (growing pauses from 1 s, 6 tries; a 429's
+  `Retry-After` is followed); 400, 401, 402 (credits used up), 403 and 404 stop the transcript (`reason: error`) while
+  the meeting and the recording go on. If OpenRouter falls more than 60 s of speech behind, the oldest waiting segment
+  is dropped (`dropped_min`, a warning).
+- **Cost and cap:** `elevenlabs/scribe-v2` cost about $0.22 per hour of audio sent (OpenRouter's reported `usage.cost`,
+  2026-11-27). The daily cap (`LIVE_TRANSCRIPT_DAILY_MIN`) counts the seconds of segments sent, so pauses are free.
+  A segment that no longer fits under the cap is not sent, and the transcript stops (`daily-cap`).
+- At a stop (leaving, `meeting_stop_recording`) requests already sent get 5 s to answer and still become finals; the
+  segment being spoken at that moment is not sent. The `NODE_DEBUG` refusal and the tenant sandbox's relay apply as
+  for ElevenLabs.
 
 **Speaking** (`meeting_speak`, once admitted and after the announcement):
 - **What is played:** `text`, synthesized by `backend` **`supertonic`** (the local TTS service at `TTS_URL`,
@@ -1410,7 +1451,8 @@ once the announcement is out.
   - `metadata` `{meeting_id, platform, seq, start_s, end_s, final, lang, speaker, speakers}`. A human final
     carries `turn_seq`, `addressed` (whether the turn names the agent, see [Group calls](#group-calls)), and the
     [turn revision fields](#meeting-turn-revisions). Transcript tags are
-    `bosun:meeting-transcript` and `bosun:meeting=<id>`.
+    `bosun:meeting-transcript` and `bosun:meeting=<id>`, plus `bosun:addressed` and `chat:addressed` on a final
+    that names the agent.
   - With `agent_partials: true`, partial text comes too, tagged `bosun:partial`, at most every
     `agent_partials_interval_s` (1.5 s), so the agent can prepare.
 - **Speaking:** text the host publishes to the channel (`channels/publish`) is acknowledged at once
@@ -1617,7 +1659,9 @@ shows (Meet: the name on Bosun's own tile, read once Bosun is in with a signed-i
 setting `name_aliases` (up to 20). Case, accents, spelling ("Glassi") and Ukrainian or
 Russian forms ("Гласі", "Глассі", "Гласси" for "Glassy") don't matter. Add the nicknames people actually use:
 `speech_settings_set({ "name_aliases": ["Гласька", "Glassy AI"] })`. Bosun only marks finals and never answers by
-itself.
+itself. Chat messages carry the same `addressed` mark. An addressed final or chat message is also tagged
+`bosun:addressed` and `chat:addressed` (channel message and push event), so a host whose wake policy wakes on
+`chat:addressed` wakes the agent for it and can let the rest wait.
 - Speak when `addressed` is true and the turn asks something of the agent.
 - Stay silent otherwise, or put a clarification in the chat.
 - "The notetaker" matches the default name `Notetaker`. Add other words the group uses for the agent to
