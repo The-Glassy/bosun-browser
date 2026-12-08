@@ -4,13 +4,14 @@
 // network_requests): no bodies, no headers but content-type, masked on the way out as read masks.
 // Sessions Bosun opens for itself (keepalive visits, meetings) have no Tabs: their popups and dialogs are handled as
 // before (popups over the cap closed, dialogs dismissed by Playwright at once).
-import { maskText, maskUrl } from './redact.mjs';
+import { maskText, maskUrl, sensitiveValues } from './redact.mjs';
 
 export const CONSOLE_PER_TAB = 500;
 export const NETWORK_PER_TAB = 1000;
 export const CLOSED_TABS_KEPT = 4; // closed tabs whose logs are still listed
 export const TEXT_MAX = 1000; // console text per entry, after masking
-const TEXT_KEEP = 4096; // console text and URLs kept per entry until read (masked first, then cut to what is shown)
+const TEXT_KEEP = 4096; // console text and URLs kept per entry until read
+const RAW_TEXT_MAX = 32 * 1024; // discard an oversized value whole, so a cut can't expose a credential prefix
 const DIALOG_TEXT_MAX = 1000;
 const NOTICES_MAX = 50;
 const PENDING_MAX = 2000; // requests without an answer yet, per tab
@@ -21,6 +22,10 @@ const STATIC = new Set(['image', 'font', 'stylesheet', 'media', 'script', 'manif
 const levelOf = (type) => (type === 'error' || type === 'assert' || type === 'pageerror' ? 'error'
   : type === 'warning' || type === 'warn' ? 'warning' : type === 'debug' || type === 'trace' ? 'debug' : 'info');
 const clip = (s, n) => String(s ?? '').slice(0, n);
+const LONG_VALUE = '[omitted: long diagnostic value]';
+const bounded = (s) => s.length <= TEXT_KEEP ? s : LONG_VALUE;
+const maskDiagnostic = (text, values = []) => maskText(text, values)
+  .replace(/(?:https?|wss?|socks5|blob:https?):\/\/[^\s<>"']+/gi, (url) => maskUrl(url, values, Infinity));
 
 class Ring {
   constructor(max) { this.max = max; this.items = []; this.dropped = 0; }
@@ -43,6 +48,7 @@ export class Tabs {
     this.notices = [];
     this.droppedNotices = 0;
     this.n = 0;
+    this.dialogSeq = 0;
     this.consoleSeq = 0;
     this.networkSeq = 0;
   }
@@ -59,11 +65,23 @@ export class Tabs {
   }
   pages() { return this.open.map((t) => t.page); }
   // Pages that can be looked into now: a page with an open dialog answers no evaluation until the dialog is gone.
-  idlePages() { return this.open.filter((t) => !t.dialog).map((t) => t.page); }
+  idlePages() { return this.open.filter((t) => !t.dialog && !t.answering).map((t) => t.page); }
+
+  safeText(text, values = []) {
+    if (this.s.hideTabText) return '[masked]';
+    const raw = String(text ?? '');
+    return raw.length <= RAW_TEXT_MAX ? maskDiagnostic(this.scrub(raw), values) : LONG_VALUE;
+  }
+
+  safeUrl(url, values = [], max = 2000) {
+    if (this.s.hideTabText) return '[masked]';
+    const raw = String(url ?? '');
+    return raw.length <= RAW_TEXT_MAX ? maskUrl(this.scrub(raw), values, max) : LONG_VALUE;
+  }
 
   // Starts following page as a tab.
   add(page, opener = null) {
-    const t = { id: ++this.n, page, opener, dialog: null, waiters: new Set(), console: new Ring(CONSOLE_PER_TAB), network: new Ring(NETWORK_PER_TAB), pending: new Map(), url: '' };
+    const t = { id: ++this.n, page, opener, dialog: null, answering: 0, revision: 0, waiters: new Set(), console: new Ring(CONSOLE_PER_TAB), network: new Ring(NETWORK_PER_TAB), pending: new Map(), url: '' };
     this.open.push(t);
     this.watch(t, page);
     return t;
@@ -82,7 +100,7 @@ export class Tabs {
     const i = this.open.indexOf(t);
     if (i < 0) return;
     this.open.splice(i, 1);
-    try { t.url = t.page.url(); } catch {}
+    try { t.url = this.s.handoff ? '' : this.safeUrl(t.page.url(), t.values); } catch {}
     if (t.dialog) { clearTimeout(t.dialog.timer); t.dialog = null; }
     t.pending.clear();
     this.closed.push(t);
@@ -93,37 +111,42 @@ export class Tabs {
     // While a human has the session (handoff) nothing is logged: what they type must not reach the agent through a
     // page that echoes it (console, a GET form's URL). The log says how much it left out.
     const mine = () => {
-      if (t.page !== page || this.s.disposed) return false;
+      if (t.page !== page || this.s.disposed || !this.open.includes(t)) return false;
       if (this.s.handoff) { t.skipped = (t.skipped ?? 0) + 1; return false; }
       if (t.skipped) { this.log(t, { level: 'info', type: 'bosun', text: `${t.skipped} console messages and requests during a human handoff were not recorded`, src: null }); t.skipped = 0; }
       return true;
     };
-    page.on('framenavigated', (f) => { if (t.page === page && f === page.mainFrame()) t.url = f.url(); });
+    page.on('framenavigated', () => {
+      if (t.page !== page) return;
+      t.revision++;
+    });
     page.on('dialog', (d) => this.onDialog(t, page, d));
     page.on('console', (m) => {
       if (!mine()) return;
       let text = '', type = 'log', loc = null;
       try { text = m.text(); type = m.type(); loc = m.location(); } catch {}
-      this.log(t, { level: levelOf(type), type, text: clip(text, TEXT_KEEP), src: loc?.url ? { url: loc.url, line: loc.lineNumber } : null });
+      this.log(t, { level: levelOf(type), type, text: bounded(this.safeText(text)), src: loc?.url ? { url: bounded(this.safeUrl(loc.url, [], Infinity)), line: loc.lineNumber } : null });
     });
     page.on('pageerror', (e) => {
-      if (mine()) this.log(t, { level: 'error', type: 'pageerror', text: clip(e?.message ?? e, TEXT_KEEP), src: null });
+      if (mine()) this.log(t, { level: 'error', type: 'pageerror', text: bounded(this.safeText(e?.message ?? e)), src: null });
     });
     page.on('request', (r) => {
       if (!mine()) return;
       let e;
-      try { e = { seq: ++this.networkSeq, at: Date.now(), tab: t.id, method: r.method(), url: clip(r.url(), TEXT_KEEP), type: r.resourceType(), state: 'pending' }; } catch { return; }
+      try { e = { seq: ++this.networkSeq, at: Date.now(), tab: t.id, method: bounded(this.safeText(r.method())), url: bounded(this.safeUrl(r.url(), [], Infinity)), type: r.resourceType(), state: 'pending' }; } catch { return; }
       t.network.push(e);
       t.pending.set(r, e);
       if (t.pending.size > PENDING_MAX) t.pending.delete(t.pending.keys().next().value);
     });
     page.on('response', (res) => {
-      const e = t.pending.get(res.request());
+      const r = res.request();
+      if (this.s.handoff) { t.pending.delete(r); return; }
+      const e = t.pending.get(r);
       if (!e) return;
       try {
         e.status = res.status();
         const h = res.headers();
-        if (h['content-type']) e.content_type = clip(h['content-type'], 100);
+        if (h['content-type']) e.content_type = bounded(this.safeText(h['content-type'].split(';', 1)[0].trim()));
         const n = Number(h['content-length']);
         if (h['content-length'] !== undefined && Number.isSafeInteger(n) && n >= 0) e.size = n;
       } catch {}
@@ -132,6 +155,7 @@ export class Tabs {
       const e = t.pending.get(r);
       if (!e) return;
       t.pending.delete(r);
+      if (this.s.handoff) return;
       e.state = 'done';
       e.ms = Date.now() - e.at;
       if (e.size === undefined) r.sizes().then((z) => { if (Number.isSafeInteger(z?.responseBodySize) && z.responseBodySize >= 0) e.size = z.responseBodySize; }, () => {});
@@ -140,31 +164,46 @@ export class Tabs {
       const e = t.pending.get(r);
       if (!e) return;
       t.pending.delete(r);
+      if (this.s.handoff) return;
       e.state = 'failed';
       e.ms = Date.now() - e.at;
-      try { e.error = clip(r.failure()?.errorText || 'failed', 200); } catch { e.error = 'failed'; }
+      try { e.error = bounded(this.safeText(r.failure()?.errorText || 'failed')); } catch { e.error = 'failed'; }
     });
   }
 
   log(t, x) { t.console.push({ seq: ++this.consoleSeq, at: Date.now(), tab: t.id, ...x }); }
 
-  // A dialog waits for handle_dialog (or dialogTimeoutMs, then it is dismissed). One a page opens while a human has
-  // the session (handoff) is dismissed at once, as before 0.30: the live view does not show the browser's dialogs.
+  // A dialog waits for handle_dialog (or dialogTimeoutMs). Where nobody can answer one it is answered at once, as the
+  // driver did before 0.30 (atOnce): while a human has the session (the live view does not show the browser's
+  // dialogs) and while a macro runs (its steps cannot answer one).
   onDialog(t, page, d) {
-    const dismiss = () => d.dismiss().catch(() => {});
-    if (this.s.disposed || t.page !== page || t.dialog) return dismiss();
-    let type = 'alert', message = '', def = '';
-    try { type = d.type(); message = d.message(); def = d.defaultValue(); } catch {}
+    let type = 'alert';
+    try { type = d.type(); } catch {}
+    // The driver's own answer: a page's "leave this page?" prompt is accepted, so the navigation or close that
+    // raised it goes on (dismissing it would keep a person or a macro on the page for good); anything else is dismissed.
+    const leave = type === 'beforeunload';
+    const atOnce = () => { (leave ? d.accept() : d.dismiss()).catch(() => {}); };
+    if (this.s.disposed || t.page !== page || t.dialog) return atOnce();
     if (this.s.handoff) {
       // What a dialog says while a human works may be what they typed: neither its text nor its default is kept.
-      dismiss();
-      this.notice({ event: 'dialog_dismissed', tab: t, type, reason: 'a human had the session (handoff): dialogs are dismissed then, unread' });
+      atOnce();
+      this.notice({ event: leave ? 'dialog_accepted' : 'dialog_dismissed', tab: t, type,
+        reason: `a human had the session (handoff): ${leave ? 'a leave prompt is accepted then, so the page could be left' : 'dialogs are dismissed then, unread'}` });
       return;
     }
-    const shown = (v, keep, max) => clip(maskText(this.scrub(clip(v, keep))), max);
-    const info = { type, message: shown(message, 4 * DIALOG_TEXT_MAX, DIALOG_TEXT_MAX), ...(type === 'prompt' ? { default_value: shown(def, 800, 200) } : {}) };
-    const x = t.dialog = { d, info, at: Date.now(), reported: false };
-    x.timer = setTimeout(() => this.settle(t, x, false, null, 'timeout'), this.dialogTimeoutMs);
+    let message = '', def = '';
+    try { message = d.message(); if (type === 'prompt') def = d.defaultValue(); } catch {}
+    const shown = (v, max) => clip(this.safeText(v, t.values), max);
+    const info = { type, message: shown(message, DIALOG_TEXT_MAX), ...(type === 'prompt' ? { default_value: shown(def, 200) } : {}), untrusted: true };
+    if (this.s.macroRun) {
+      atOnce();
+      this.notice({ event: leave ? 'dialog_accepted' : 'dialog_dismissed', tab: t, ...info,
+        reason: `a macro was running: ${leave ? 'a leave prompt is accepted then' : 'dialogs are dismissed then'} (macro steps cannot answer one)` });
+      return;
+    }
+    const x = t.dialog = { id: ++this.dialogSeq, d, info, at: Date.now(), reported: false };
+    // Unanswered: dismissed, but a leave prompt accepted (the navigation the agent asked for goes on, as before 0.30).
+    x.timer = setTimeout(() => this.settle(t, x, leave, null, 'timeout'), this.dialogTimeoutMs);
     x.timer.unref?.();
     this.notice({ event: 'dialog_opened', tab: t, dialog: x });
     for (const w of [...t.waiters]) w(x);
@@ -177,16 +216,31 @@ export class Tabs {
     return { promise, cancel: () => t.waiters.delete(fn) };
   }
 
+  // The sensitive field values of tab t's page as they are now (what read masks), for the text of a dialog the page
+  // may open next: once it is open the page answers nothing. Kept as they were when the page does not answer in time.
+  async refresh(t, ms = 1000) {
+    if (!t || t.dialog || t.answering || !this.open.includes(t)) return;
+    const page = t.page;
+    let timer;
+    const v = await Promise.race([sensitiveValues(page).catch(() => null), new Promise((r) => { timer = setTimeout(() => r(null), ms); })]);
+    clearTimeout(timer);
+    if (v && t.page === page) t.values = v;
+  }
+
   // Answers dialog x of tab t (once). why: 'agent' (handle_dialog), 'timeout', 'replaced', 'closed'.
   async settle(t, x, accept, text, why) {
     if (t.dialog !== x) return false;
     t.dialog = null;
+    t.answering++;
     clearTimeout(x.timer);
     try {
       if (accept) await x.d.accept(x.info.type === 'prompt' ? (text ?? x.d.defaultValue()) : undefined);
       else await x.d.dismiss();
-    } catch {}
-    if (why === 'timeout') this.notice({ event: 'dialog_dismissed', tab: t, ...x.info, reason: `nobody answered it within ${Math.round(this.dialogTimeoutMs / 1000)} s (handle_dialog)` });
+    } catch {} finally { t.answering--; }
+    if (why === 'timeout') {
+      this.notice({ event: accept ? 'dialog_accepted' : 'dialog_dismissed', tab: t, dialog_id: x.id, ...x.info,
+        reason: `nobody answered it within ${Math.round(this.dialogTimeoutMs / 1000)} s (handle_dialog)${accept ? ': a leave prompt is accepted then' : ''}` });
+    }
     return true;
   }
 
@@ -201,7 +255,9 @@ export class Tabs {
   // What the dialog x says, for a result or an error.
   describe(t, x) {
     const left = Math.max(0, Math.round((x.at + this.dialogTimeoutMs - Date.now()) / 1000));
-    return { tab: this.indexOf(t), ...x.info, dismissed_in_sec: left };
+    const { message, default_value, ...info } = x.info;
+    return { tab: this.indexOf(t), dialog_id: x.id, ...info, message: clip(this.safeText(message, t.values), DIALOG_TEXT_MAX),
+      ...(default_value !== undefined ? { default_value: clip(this.safeText(default_value, t.values), 200) } : {}), dismissed_in_sec: left };
   }
 
   notice(n) {
@@ -224,12 +280,14 @@ export class Tabs {
         const t = n.tab;
         if (this.indexOf(t) === null) continue;
         let url = '';
-        try { url = t.page.url(); } catch {}
-        out.push({ event: 'tab_opened', tab: this.indexOf(t), url: maskUrl(url), ...(t.opener && this.byId(t.opener) ? { opened_by: this.indexOf(this.byId(t.opener)) } : {}), next: `tabs { action: "select", index: ${this.indexOf(t)} } to work in it` });
+        try { if (!n.human) url = t.page.url(); } catch {}
+        out.push({ event: 'tab_opened', tab: this.indexOf(t), ...(url ? { url: this.safeUrl(url) } : {}), ...(t.opener && this.byId(t.opener) ? { opened_by: this.indexOf(this.byId(t.opener)) } : {}), next: `tabs { action: "select", index: ${this.indexOf(t)} } to work in it` });
       } else if (n.event === 'tab_closed') {
-        out.push({ event: 'tab_closed', url: maskUrl(n.url ?? ''), ...(n.selected ? { selected: where(n.selected) } : {}), ...(n.reason ? { reason: n.reason } : {}) });
-      } else if (n.event === 'dialog_dismissed') {
+        out.push({ event: 'tab_closed', ...(n.url ? { url: this.safeUrl(n.url) } : {}), ...(n.selected ? { selected: where(n.selected) } : {}), ...(n.reason ? { reason: n.reason } : {}) });
+      } else if (n.event === 'dialog_dismissed' || n.event === 'dialog_accepted') {
         const { event, tab, ...rest } = n;
+        if (rest.message !== undefined) rest.message = clip(this.safeText(rest.message, tab.values), DIALOG_TEXT_MAX);
+        if (rest.default_value !== undefined) rest.default_value = clip(this.safeText(rest.default_value, tab.values), 200);
         out.push({ event, tab: where(tab), ...rest });
       } else out.push(n);
     }
@@ -239,13 +297,20 @@ export class Tabs {
 
   // The tab list as tabs and sessions show it.
   async list() {
-    const title = (p) => Promise.race([p.title().catch(() => ''), new Promise((r) => setTimeout(() => r(''), 1500).unref?.())]);
-    return Promise.all(this.open.map(async (t, index) => ({
-      index, url: maskUrl(t.page.url()), title: t.dialog ? '' : maskText(clip(await title(t.page), 300)),
-      ...(t.page === this.s.page ? { selected: true } : {}),
-      ...(t.opener && this.byId(t.opener) ? { opened_by: this.indexOf(this.byId(t.opener)) } : {}),
-      ...(t.dialog ? { dialog: t.dialog.info.type } : {}),
-    })));
+    return Promise.all(this.open.map(async (t, index) => {
+      const p = t.page;
+      const inspected = t.dialog || t.answering ? null : await Promise.race([
+        Promise.all([p.title(), sensitiveValues(p)]).catch(() => null),
+        new Promise((r) => setTimeout(() => r(null), 1500).unref?.()),
+      ]);
+      if (inspected) t.values = inspected[1];
+      return {
+        index, url: this.safeUrl(p.url(), t.values), title: inspected ? clip(this.safeText(inspected[0], t.values), 300) : '',
+        ...(p === this.s.page ? { selected: true } : {}),
+        ...(t.opener && this.byId(t.opener) ? { opened_by: this.indexOf(this.byId(t.opener)) } : {}),
+        ...(t.dialog ? { dialog: t.dialog.info.type } : {}),
+      };
+    }));
   }
 
   // console_messages: entries after since, at level or above, from every tab (or tab), oldest first; values: what
@@ -257,8 +322,8 @@ export class Tabs {
     const where = (id) => this.indexOf(this.byId(id)) ?? 'closed';
     const entries = all.slice(0, limit).map((e) => ({
       seq: e.seq, at: new Date(e.at).toISOString(), tab: where(e.tab), level: e.level, ...(e.type !== e.level && e.type !== 'log' ? { type: e.type } : {}),
-      text: maskText(e.text, values).slice(0, TEXT_MAX),
-      ...(e.src ? { source: `${maskUrl(e.src.url, values, 300)}${Number.isInteger(e.src.line) ? `:${e.src.line + 1}` : ''}` } : {}),
+      text: clip(this.safeText(e.text, values), TEXT_MAX),
+      ...(e.src ? { source: `${this.safeUrl(e.src.url, values, 300)}${Number.isInteger(e.src.line) ? `:${e.src.line + 1}` : ''}` } : {}),
     }));
     const note = this.s.engine === 'patchright' ? { note: 'patchright keeps the console API off (pages could detect it), so what page scripts log and their uncaught errors are not seen; only the browser\'s own messages (failed loads) are. Use engine chromium to see them.' } : {};
     return { last_seq: this.consoleSeq, ...note, entries, ...(all.length > limit ? { more: true, next: `call again with since: ${entries.at(-1).seq}` } : {}), ...(tabs.some((t) => t.console.lost(since)) ? { dropped: 'older entries were dropped (each tab keeps the last 500)' } : {}) };
@@ -272,12 +337,12 @@ export class Tabs {
     const where = (id) => this.indexOf(this.byId(id)) ?? 'closed';
     const all = tabs.flatMap((t) => t.network.items).filter((e) => e.seq > since).sort((a, b) => a.seq - b.seq)
       .filter((e) => statics || !(e.state === 'done' && STATIC.has(e.type) && e.status < 400))
-      .map((e) => ({ e, url: maskUrl(e.url, values) }))
+      .map((e) => ({ e, url: this.safeUrl(e.url, values) }))
       .filter((x) => !f || x.url.toLowerCase().includes(f));
     const entries = all.slice(0, limit).map(({ e, url }) => ({
-      seq: e.seq, at: new Date(e.at).toISOString(), tab: where(e.tab), method: e.method, url, type: e.type, state: e.state,
-      ...(e.status !== undefined ? { status: e.status } : {}), ...(e.content_type ? { content_type: e.content_type } : {}),
-      ...(e.size !== undefined ? { size: e.size } : {}), ...(e.ms !== undefined ? { ms: e.ms } : {}), ...(e.error ? { error: e.error } : {}),
+      seq: e.seq, at: new Date(e.at).toISOString(), tab: where(e.tab), method: clip(this.safeText(e.method, values), 40), url, type: e.type, state: e.state,
+      ...(e.status !== undefined ? { status: e.status } : {}), ...(e.content_type ? { content_type: clip(this.safeText(e.content_type, values), 100) } : {}),
+      ...(e.size !== undefined ? { size: e.size } : {}), ...(e.ms !== undefined ? { ms: e.ms } : {}), ...(e.error ? { error: clip(this.safeText(e.error, values), 200) } : {}),
     }));
     return { last_seq: this.networkSeq, entries, ...(all.length > limit ? { more: true, next: `call again with since: ${entries.at(-1).seq}` } : {}), ...(tabs.some((t) => t.network.lost(since)) ? { dropped: 'older entries were dropped (each tab keeps the last 1000)' } : {}) };
   }
@@ -299,5 +364,5 @@ export class Tabs {
 // The error a page tool gets while a dialog is open on the selected tab.
 export function dialogOpenError(tabs, t, x) {
   const d = tabs.describe(t, x);
-  return coded('DIALOG_OPEN', `a ${d.type} dialog is open on this tab ("${d.message.slice(0, 200)}"): answer it with handle_dialog first (without an answer it is dismissed in ${d.dismissed_in_sec} s)`);
+  return coded('DIALOG_OPEN', `a ${d.type} dialog is open on this tab: answer it with handle_dialog first (without an answer it is dismissed in ${d.dismissed_in_sec} s)`);
 }
