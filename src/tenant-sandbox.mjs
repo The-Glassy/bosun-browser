@@ -128,9 +128,7 @@ async function hostRelays(cfg, tenant, dir, cleanup, stores) {
     routes.set(name, { socketPath: `${SOCKETS.relay}/${leaf}`, username: proxy.username, password: proxy.password,
       egress: egress ? { server: egress.server } : null });
   }
-  const elevenLabsUrl = elevenLabsAllowed(cfg, tenant) ? cfg.elevenlabs?.baseUrl : null;
-  for (const [service, url] of [['tts', cfg.ttsUrl], ['elevenlabs', elevenLabsUrl]]) {
-    if (!cfg.features.meetings || !url) continue;
+  for (const [service, url] of providerTargets(cfg, tenant)) {
     const target = new URL(url);
     const destination = { host: target.hostname.replace(/^\[|\]$/g, ''), port: Number(target.port || (target.protocol === 'https:' ? 443 : 80)) };
     const forwarder = await forwardTcp({ path: path.join(dir, service) }, destination);
@@ -149,13 +147,27 @@ async function hostRelays(cfg, tenant, dir, cleanup, stores) {
   return { routes, providerSockets, secretBroker };
 }
 
+// The providers a tenant's worker dials itself (through a host relay), as [service, URL]: none with meetings off.
+// ElevenLabs only for a tenant the operator allows it. OpenRouter only for a tenant that can join a meeting: a
+// read-only (ephemeral) token has no meeting tools, so its worker gets neither the relay nor, with it, the key.
+export function providerTargets(cfg, tenant) {
+  if (!cfg.features.meetings) return [];
+  return [
+    ['tts', cfg.ttsUrl],
+    ['elevenlabs', elevenLabsAllowed(cfg, tenant) ? cfg.elevenlabs?.baseUrl : null],
+    ['openrouter', policyOf(cfg, tenant) !== 'ephemeral' ? cfg.openrouter?.baseUrl : null],
+  ].filter(([, url]) => url);
+}
+
 const tenantOnly = (map, tenant) => new Map(map?.has(tenant) ? [[tenant, map.get(tenant)]] : []);
 const routePrefix = (tenant) => `/tenant/${tenant}`;
 
 export function workerConfig(cfg, tenant, state, token, live, routes, providerSockets, secretBroker = null) {
   return {
     ...cfg, dataDir: state, tenantSandbox: false, warnUnsafeShared: false, metricsToken: null,
+    // A provider key goes only to a worker that has the provider's relay (providerTargets).
     elevenlabs: providerSockets.elevenlabs ? cfg.elevenlabs : null,
+    openrouter: providerSockets.openrouter ? cfg.openrouter : null,
     tokens: [{ tenant, token }], policies: new Map([[tenant, policyOf(cfg, tenant)]]),
     ws: cfg.ws ? { maxConnections: cfg.ws.maxConnections, allowNoToken: false, allowedOrigins: [] } : null,
     live: live ? { baseUrl: `${live.baseUrl}${routePrefix(tenant)}` } : null, uploadBaseUrl: null,

@@ -22,11 +22,12 @@ import { meet } from './platforms/meet.mjs';
 import { zoom } from './platforms/zoom.mjs';
 import { pulseAudio } from './audio.mjs';
 import { LiveTranscript, TranscriptUsage } from './transcript.mjs';
+import { OpenRouterTranscript, NODE_DEBUG_REFUSED as OPENROUTER_NODE_DEBUG_REFUSED } from './transcript-openrouter.mjs';
 import { nodeDebugOn } from '../secrets.mjs';
 import { ELEVENLABS_DENIED, ELEVENLABS_FALLBACK, NODE_DEBUG_REFUSED, elevenLabsAllowed } from './elevenlabs.mjs';
 import { synthesizeWav, splitSpeech, takeSentences, probeSeconds, audioFormat } from './speech.mjs';
 import { SpeechSettings, SETTINGS, PER_CALL, REMOVED, removedSetting, DEFAULTS, MEETING_DEFAULTS } from './settings.mjs';
-import { CHANNEL_PREFIX } from '../events.mjs';
+import { ADDRESSED_TAGS, CHANNEL_PREFIX } from '../events.mjs';
 import { aliasKeys, isAddressed } from './addressed.mjs';
 import { RecordingLinks } from './recording-links.mjs';
 import { SpeakerTimeline, speakerFile } from './speaker-timeline.mjs';
@@ -306,6 +307,15 @@ export class Meetings {
 
   // Capacity, synchronously: a meeting still setting up (audio server, browser launch) has no session yet but will
   // need one, so it counts. No audio server starts for a meeting that could not get a session.
+  // The live transcript backend for this tenant: the installation's (LIVE_TRANSCRIPT_BACKEND or the key that is set),
+  // or OpenRouter when that is ElevenLabs and the tenant has no access to the installation ElevenLabs key; null: none.
+  liveBackend(tenant) {
+    const backend = this.cfg.liveTranscriptBackend;
+    if (backend === 'elevenlabs' && elevenLabsAllowed(this.cfg, tenant)) return backend;
+    // Also null where this process holds no OpenRouter key (a sandboxed worker that was not handed one).
+    return backend && this.cfg.openrouter ? 'openrouter' : null;
+  }
+
   capacity(tenant) {
     // Dry runs that have not got their session yet count like meetings still setting up.
     const starting = [...this.active.values(), ...this.dryRuns].filter((x) => !x.session && !x.finishing && !x.handedOver);
@@ -318,7 +328,7 @@ export class Meetings {
   // what Bosun sees there (platform.inspect): the lobby kind, the button it would click, microphone and camera,
   // and whether a challenge is shown. Meet can admit the profile on load. The session is closed right after.
   async inspect(tenant, { url, profile, engine, liveTranscript }) {
-    if (liveTranscript && !elevenLabsAllowed(this.cfg, tenant)) throw new Error(LIVE_TRANSCRIPT_DENIED);
+    if (liveTranscript && !elevenLabsAllowed(this.cfg, tenant) && !this.liveBackend(tenant)) throw new Error(LIVE_TRANSCRIPT_DENIED);
     const checked = await this.check(tenant, { url, profile, engine });
     const { platform, eng } = checked;
     url = checked.url;
@@ -402,10 +412,12 @@ export class Meetings {
       meetingSettings.owner_name.value, { live: liveTranscript, video: recordVideo, optOutDetection: optOutMode === 'on' },
     );
     vadSilenceS ??= defaults.values.vad_silence_s;
+    let liveBackend = null;
     if (liveTranscript) {
-      if (defaults.elevenlabs) throw new Error(LIVE_TRANSCRIPT_DENIED);
-      if (!this.cfg.elevenlabs) throw new Error('live_transcript needs ElevenLabs (ELEVENLABS_API_KEY is not set on this Bosun); join without it');
-      if (nodeDebugOn()) throw new Error(`live_transcript is refused: ${NODE_DEBUG_REFUSED}`);
+      liveBackend = this.liveBackend(tenant);
+      if (!liveBackend && !elevenLabsAllowed(this.cfg, tenant)) throw new Error(LIVE_TRANSCRIPT_DENIED);
+      if (!liveBackend) throw new Error('live_transcript needs ElevenLabs or OpenRouter (neither ELEVENLABS_API_KEY nor OPENROUTER_API_KEY is set on this Bosun); join without it');
+      if (nodeDebugOn()) throw new Error(`live_transcript is refused: ${liveBackend === 'openrouter' ? OPENROUTER_NODE_DEBUG_REFUSED : NODE_DEBUG_REFUSED}`);
       if (this.usage.left(tenant) <= 0) throw new Error(`the daily live transcript limit (${this.usage.capSec / 60} min) is used up for today; join without live_transcript`);
     }
     const checked = await this.check(tenant, { url, profile, engine });
@@ -423,7 +435,7 @@ export class Meetings {
       recordVideo, videoFps, videoReserved: recordVideo,
       aloneLeaveSec: meetingSettings.alone_leave_sec.value, firstJoinerWaitSec: meetingSettings.first_joiner_wait_sec.value, othersSeen: false,
       meetingSettings, announce: meetingSettings.announce_text.value,
-      live: liveTranscript, partials: transcriptPartials, vadSilenceS, transcript: null, speech: null, speechSeq: 0,
+      live: liveTranscript, liveBackend, partials: transcriptPartials, vadSilenceS, transcript: null, speech: null, speechSeq: 0,
       announceMode, announced: { sent_to: null, failures: [] }, chatTo: announceMode === 'host' ? 'host' : 'everyone', chatError: null,
       maxWaitMs: maxWaitAdmitMin * 60_000, state: 'joining', reason: null, error: null,
       createdAt: this.now(), admittedAt: null, endedAt: null, rig: null, session: null, rec: null, stopping: null, recMs: 0, file: null, deleted: false,
@@ -611,9 +623,14 @@ export class Meetings {
   startTranscript(m) {
     if (!m.live || m.transcript || m.noRecord || m.optedOut || m.state === 'ended') return;
     if (!m.rig.capture) { m.transcriptError = 'this audio backend cannot capture the meeting audio'; return; }
-    m.transcript = new LiveTranscript({
-      cfg: this.cfg, source: m.rig.capture(), tenant: m.tenant, usage: this.usage,
-      partials: true, vadSilenceS: m.vadSilenceS, now: this.now,
+    // ElevenLabs' realtime socket (partials and finals; it checks the tenant again before attaching the key), or
+    // OpenRouter's transcription endpoint (finals only, a request per pause).
+    const backend = m.liveBackend || this.liveBackend(m.tenant);
+    if (!backend) { m.transcriptError = LIVE_TRANSCRIPT_DENIED; return; }
+    const { apiKey, baseUrl, model, zdr } = this.cfg.openrouter || {};
+    m.transcript = new (backend === 'openrouter' ? OpenRouterTranscript : LiveTranscript)({
+      ...(backend === 'openrouter' ? { apiKey, baseUrl, model, zdr, socketPath: this.cfg.providerSockets?.openrouter } : { cfg: this.cfg }),
+      source: m.rig.capture(), tenant: m.tenant, usage: this.usage, partials: true, vadSilenceS: m.vadSilenceS, now: this.now,
       on: {
         // Never thrown into the transcript's socket or timers (that would end the process): the text is emitted as it was.
         partial: (seg) => { try { this.onPartial(m, seg); } catch (e) { console.error(`bosun meeting ${m.id}: partial: ${oneLine(e)}`); } },
@@ -1280,7 +1297,8 @@ export class Meetings {
         ...(seg.turn_id ? { turn_id: seg.turn_id, revision: seg.revision, supersedes: seg.supersedes, text_mode: seg.supersedes ? 'append' : 'full' } : {}),
         ...(seg.merged_seqs ? { merged_seqs: seg.merged_seqs } : {}), ...(seg.held_ms !== undefined ? { held_ms: seg.held_ms } : {}), ...(seg.echo ? { echo_suspected: true } : {}),
       },
-      tags: ['bosun:meeting-transcript', `bosun:meeting=${m.id}`, ...(seg.final ? [] : ['bosun:partial']), ...(seg.echo ? ['bosun:echo-suspected'] : [])],
+      tags: ['bosun:meeting-transcript', `bosun:meeting=${m.id}`, ...(seg.final ? [] : ['bosun:partial']), ...(seg.echo ? ['bosun:echo-suspected'] : []),
+        ...(seg.final && seg.addressed ? ADDRESSED_TAGS : [])],
     };
     return this.bus.channelIncoming(m.tenant, m.channelId, [msg]);
   }
@@ -1565,10 +1583,14 @@ export class Meetings {
       const named = !!msg.sender && !SELF_SENDERS.test(msg.sender) && msg.sender !== m.name && msg.sender !== m.info.selfName;
       const rest = named ? msg.text : this.withoutOwn(m, msg.text);
       if (!normalize(rest)) continue;
-      const entry = { seq: ++m.chatSeq, at: new Date(this.now()).toISOString(), sender: msg.sender || null, text: msg.text, ...(edited ? { edited: true } : {}) };
+      // Whether the message names the agent, as a transcript final does (judged on what is not Bosun's own words).
+      // Never in the way of the objection check below: settings that cannot be read leave the message unmarked.
+      let addressed = false;
+      try { addressed = isAddressed(rest, this.aliases(m, this.settings.effective(m.tenant).values)); } catch (e) { console.error(`bosun meeting ${m.id}: chat addressed: ${oneLine(e)}`); }
+      const entry = { seq: ++m.chatSeq, at: new Date(this.now()).toISOString(), sender: msg.sender || null, text: msg.text, addressed, ...(edited ? { edited: true } : {}) };
       m.chat.push(entry);
       if (m.chat.length > MAX_CHAT) m.chat.shift();
-      this.emit(m, 'chat', { sender: entry.sender, text: entry.text, ...(edited ? { edited: true } : {}) });
+      this.emit(m, 'chat', { sender: entry.sender, text: entry.text, addressed, ...(edited ? { edited: true } : {}) });
       if (m.optOutMode === 'on' && !m.optedOut && matchOptOut(rest)) await this.optOut(m, entry);
       if (m.state === 'ended') return;
     }

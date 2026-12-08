@@ -387,7 +387,7 @@ export class LiveTranscript {
     const avg = this.lags.length ? this.lags.reduce((a, b) => a + b, 0) / this.lags.length : null;
     return {
       state: this.state, ...(this.reason ? { reason: this.reason } : {}), ...(this.error ? { error: this.error } : {}),
-      model: EL_MODEL, vad_silence_s: this.vadSilenceS, zero_retention: this.zeroRetention, ...(this.warnings.length ? { warnings: this.warnings } : {}),
+      backend: 'elevenlabs', model: EL_MODEL, vad_silence_s: this.vadSilenceS, zero_retention: this.zeroRetention, ...(this.warnings.length ? { warnings: this.warnings } : {}),
       segments: this.seq, streamed_min: round(this.streamedSec / 60), today_min: round(this.usage.used(this.tenant) / 60), daily_cap_min: round(this.usage.capSec / 60),
       ...(avg !== null ? { final_lag_s: { avg: round(avg), max: round(Math.max(...this.lags)) } } : {}),
       started_at: new Date(this.startedAt).toISOString(),

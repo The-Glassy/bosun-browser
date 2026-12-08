@@ -55,7 +55,9 @@ const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 // our tile is told by its "Backgrounds and effects" button, not data-self-name (live Meet, 2026-11-02).
 // chatReadyMs: clicks on the chat button in the first that many ms of the call do nothing (Meet still settling).
 // direct: a host lands in the call on load. shareDialog covers the call controls; cameraProblem replaces the toggle.
-function app({ title = '', lang = 'en', toggles = 'ok', signedIn = false, bareName = false, searchBox = false, bigChallenge = false, account = false, dialog = false, readyMs = 0, elsewhere = false, live = false, joinName = null, liveChat = false, chatOff = false, chatUi = null, chatReadyMs = 0, selfName = 'self', selfMark = null, direct = false, shareDialog = false, cameraProblem = false }) {
+// micProblem: the microphone toggle is "Microphone problem. Show more info" in the lobby and the call (Meet in a container
+// without a usable audio input, with no "not found" text), and clicking it does nothing.
+function app({ title = '', lang = 'en', toggles = 'ok', signedIn = false, bareName = false, searchBox = false, bigChallenge = false, account = false, dialog = false, readyMs = 0, elsewhere = false, live = false, joinName = null, liveChat = false, chatOff = false, chatUi = null, chatReadyMs = 0, selfName = 'self', selfMark = null, direct = false, shareDialog = false, cameraProblem = false, micProblem = false }) {
   const L = UI[lang];
   const de = lang === 'de';
   const joinButtons = elsewhere
@@ -68,7 +70,7 @@ function app({ title = '', lang = 'en', toggles = 'ok', signedIn = false, bareNa
   return `<!doctype html><meta charset="utf-8"><title>Meet</title>
 <style>[hidden]{display:none!important} .tile{display:inline-block;width:80px;height:60px;background:#333;margin:4px}</style>
 <div id="lobby"${direct ? ' hidden' : ''}><h1>${esc(bareName ? "What's your name?" : L.ready)}</h1>
-  <button id="mic" aria-label="${esc(L.micOff)}"${toggles === 'disabledOn' ? ' disabled' : ''}>mic</button><button id="cam" aria-label="${esc(L.camOff)}">cam</button>
+  <button id="mic" aria-label="${micProblem ? 'Microphone problem. Show more info' : esc(L.micOff)}"${toggles === 'disabledOn' ? ' disabled' : ''}>mic</button><button id="cam" aria-label="${esc(L.camOff)}">cam</button>
   ${toggles === 'nodevices' ? `<p>${esc(L.noCam)}</p><p>${esc(L.noMic)}</p>` : toggles === 'staleBanner' ? `<p>${esc(L.noMic)}</p>` : ''}
   ${searchBox ? '<input type="text" id="search" aria-label="Search">' : ''}
   ${nameField}${joinButtons}
@@ -121,6 +123,8 @@ $('cam').onclick = () => { cam = !cam; $('cam').setAttribute('aria-label', cam ?
 if (TOGGLES === 'none' || TOGGLES === 'nodevices') { $('mic').hidden = $('cam').hidden = true; }
 if (TOGGLES === 'nodevices') { mic = cam = false; }
 if (TOGGLES === 'stuck' || TOGGLES === 'staleBanner') $('mic').onclick = null;
+const MIC_PROBLEM = ${micProblem ? 'true' : 'false'};
+if (MIC_PROBLEM) { mic = false; $('mic').onclick = null; }
 const ask = (via) => () => { const f = document.querySelector('#lobby input:not(#search)'), q = $('search'); post('ask', { name: f ? f.value : null, mic, cam, via, ...(q ? { search: q.value } : {}) }); };
 if ($('ask')) $('ask').onclick = ask('ask');
 if ($('switch')) { $('switch').onclick = ask('switch'); $('too').onclick = ask('too'); $('other').onclick = () => { $('menu').hidden = !$('menu').hidden; }; }
@@ -137,10 +141,10 @@ if (CHAT_UI === 'hiddenToolbar') document.addEventListener('mousemove', () => { 
 document.querySelector('[aria-label="' + L.leave + '"]').onclick = () => post('leave', {});
 // In the call: the microphone as the lobby left it, a hand to raise (also Ctrl+Alt+H), and an ear on the microphone.
 let callMic = null, hand = false, played = 0, ear = null;
-const micLabel = () => $('callMic').setAttribute('aria-label', (callMic ? L.micOff : L.micOn) + ' (ctrl + d)');
+const micLabel = () => $('callMic').setAttribute('aria-label', MIC_PROBLEM ? 'Microphone problem. Show more info' : (callMic ? L.micOff : L.micOn) + ' (ctrl + d)');
 // micStuckOn (room option, read from the state): the call's microphone won't turn off again.
 let micStuckOn = false;
-$('callMic').onclick = () => { if (callMic && micStuckOn) return; callMic = !callMic; micLabel(); post('media', { mic: callMic }); };
+$('callMic').onclick = () => { if ((callMic && micStuckOn) || MIC_PROBLEM) return; callMic = !callMic; micLabel(); post('media', { mic: callMic }); };
 if ($('callCam') && !${cameraProblem}) $('callCam').onclick = () => {
   cam = !cam;
   $('callCam').setAttribute('aria-label', cam ? L.camOff : L.camOn);

@@ -111,6 +111,11 @@ export function loadConfig(env = process.env) {
     liveTranscriptDailyMin: int(env, 'LIVE_TRANSCRIPT_DAILY_MIN', 180, 1, 24 * 60),
     elevenlabs: null,
     ...elevenLabsAccess(env),
+    // The live transcript through OpenRouter's speech-to-text endpoint instead (src/meetings/transcript-openrouter.mjs):
+    // null without OPENROUTER_API_KEY. liveTranscriptBackend: which one meeting_join uses (LIVE_TRANSCRIPT_BACKEND;
+    // unset: elevenlabs when its key is set, else openrouter when that key is), null: none.
+    openrouter: null,
+    liveTranscriptBackend: null,
     // Speaking in meetings (meeting_speak with text): the local OpenAI-style TTS service (Supertonic) and its default
     // voice. The env fallbacks of the speech settings (src/meetings/settings.mjs; null: not set): the backend
     // meeting_speak uses when none is passed (TTS_DEFAULT_BACKEND; elevenlabs without a key falls back to supertonic,
@@ -235,6 +240,24 @@ export function loadConfig(env = process.env) {
     if (voice && !/^[A-Za-z0-9]{10,40}$/.test(voice)) throw new Error('ELEVENLABS_VOICE must be an ElevenLabs voice id');
     cfg.elevenlabs = { apiKey: key, baseUrl: base.origin, voice };
   }
+  if (env.OPENROUTER_API_KEY) {
+    const key = String(env.OPENROUTER_API_KEY).trim();
+    if (!/^[\x21-\x7e]{10,200}$/.test(key)) throw new Error('OPENROUTER_API_KEY is not a valid API key');
+    let base;
+    try { base = new URL(env.OPENROUTER_BASE_URL || 'https://openrouter.ai'); } catch { throw new Error('OPENROUTER_BASE_URL is not a valid URL'); }
+    const local = base.protocol === 'http:' && isLoopbackHost(base.hostname.replace(/^\[|\]$/g, ''));
+    if (!local && !(base.protocol === 'https:' && /(?:^|\.)openrouter\.ai$/.test(base.hostname))) throw new Error('OPENROUTER_BASE_URL must be an https://*.openrouter.ai host (or http on loopback, for tests)');
+    if (base.pathname !== '/' || base.search || base.username || base.password) throw new Error('OPENROUTER_BASE_URL is a host only (no path, query or credentials)');
+    const model = env.OPENROUTER_STT_MODEL || 'elevenlabs/scribe-v2';
+    if (!/^[a-z0-9][a-z0-9._-]{0,60}\/[a-z0-9][a-z0-9._:-]{0,80}$/i.test(model)) throw new Error('OPENROUTER_STT_MODEL must be an OpenRouter model id such as elevenlabs/scribe-v2');
+    cfg.openrouter = { apiKey: key, baseUrl: base.origin, model, zdr: flag(env, 'OPENROUTER_STT_ZDR', true) };
+  }
+  if (env.LIVE_TRANSCRIPT_BACKEND) {
+    const backend = env.LIVE_TRANSCRIPT_BACKEND;
+    if (!['elevenlabs', 'openrouter'].includes(backend)) throw new Error(`LIVE_TRANSCRIPT_BACKEND must be elevenlabs or openrouter (got "${backend}")`);
+    if (!cfg[backend]) throw new Error(`LIVE_TRANSCRIPT_BACKEND=${backend} needs ${backend === 'elevenlabs' ? 'ELEVENLABS_API_KEY' : 'OPENROUTER_API_KEY'}`);
+    cfg.liveTranscriptBackend = backend;
+  } else cfg.liveTranscriptBackend = cfg.elevenlabs ? 'elevenlabs' : cfg.openrouter ? 'openrouter' : null;
   if (env.TTS_DEFAULT_BACKEND) {
     const backend = env.TTS_DEFAULT_BACKEND;
     if (!['supertonic', 'elevenlabs'].includes(backend)) throw new Error(`TTS_DEFAULT_BACKEND must be supertonic or elevenlabs (got "${backend}")`);

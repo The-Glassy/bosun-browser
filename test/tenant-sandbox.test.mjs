@@ -52,6 +52,17 @@ test('sandbox address checks reject private DNS answers, numeric aliases and wil
   assert.match((await target(patterns, 'other.example.net', '1.1.1.1')).denied, /allowlist/);
 });
 
+test('direct and named sandbox exits reject private DNS answers without connecting', async () => {
+  const allow = [parseHostPattern('*')];
+  for (const remote of [false, true]) {
+    for (const address of ['10.78.0.10', '10.80.0.10', '127.0.0.1', '169.254.169.254']) {
+      const lookup = async () => address;
+      const result = await resolveTarget(allow, 'page.test', 443, lookup, remote, true);
+      assert.match(result.denied, /private destination/);
+    }
+  }
+});
+
 test('tenant egress exit limits validate and select only the configured exits', () => {
   const env = { BROWSER_TOKEN: TOKEN, BROWSER_EGRESS_PROXIES: '{"office":"http://exit.example.org:3128"}' };
   assert.deepEqual([...exitsFor(loadConfig(env), 'default')], ['default', 'direct', 'office']);

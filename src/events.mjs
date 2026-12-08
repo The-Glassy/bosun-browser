@@ -27,6 +27,9 @@ export const MEETING_TAGS = {
   transcript: 'bosun:meeting-transcript', 'transcript-stopped': 'bosun:meeting-transcript-stopped', speech: 'bosun:meeting-speech',
   'mic-open': 'bosun:meeting-mic-open', 'turn-extended': 'bosun:meeting-turn-extended', 'turn-restored': 'bosun:meeting-turn-restored',
 };
+// On a final or a chat message that names the agent (addressed: true), next to the kind's own tag, so a host's wake
+// policy can wake the agent for it: Bosun's own, and the generic one hosts use for a message to the agent.
+export const ADDRESSED_TAGS = ['bosun:addressed', 'chat:addressed'];
 export const CHANNEL_PREFIX = 'bosun:meeting:';
 export const DOWNLOAD_SET = 'bosun.download';
 export const DOWNLOAD = 'bosun:download';
@@ -56,7 +59,7 @@ export const MANIFEST = {
       uses: ['pushEvents'],
       tagOntology: {
         tags: {
-          [MEETING_TAGS.chat]: { desc: 'a chat message in the meeting (origin: meeting_id, sender, text)' },
+          [MEETING_TAGS.chat]: { desc: 'a chat message in the meeting (origin: meeting_id, sender, text, addressed)' },
           [MEETING_TAGS.optout]: { desc: 'someone asked not to be recorded; the recording was stopped and deleted' },
           [MEETING_TAGS.ended]: { desc: 'Bosun left the meeting; origin carries duration and the recording (if any)' },
           [MEETING_TAGS.announce]: { desc: 'the recording announcement reached only the host, or could not be posted (origin: mode, sent_to host|failed, reason, error); Bosun records anyway' },
@@ -66,6 +69,8 @@ export const MANIFEST = {
           [MEETING_TAGS['mic-open']]: { desc: 'WARNING: Bosun could not mute its microphone again after speaking; it may still be on (origin: mute_error, gave_up when the retries are over). meeting_mute {on: true} takes it over' },
           [MEETING_TAGS['turn-extended']]: { desc: 'the speaker continued before the agent answered. Wait for the next turn revision (origin: turn_id, revision, turn_seq, reopen_attempt, speaker); publishes for the old revision are dropped unless superseded_publish is "speak"' },
           [MEETING_TAGS['turn-restored']]: { desc: 'a reopened turn gained no finalized speech. The existing revision can be answered again (origin: turn_id, revision, turn_seq, reopen_attempt, speaker)' },
+          [ADDRESSED_TAGS[0]]: { desc: 'with bosun:meeting-transcript (finals) or bosun:meeting-chat: the text names the agent (join name, account name the call shows, name_aliases); origin.addressed is true' },
+          [ADDRESSED_TAGS[1]]: { desc: 'the same as bosun:addressed, under the generic tag hosts wake an agent for' },
         },
         keyed: { 'bosun:meeting': { open: true }, 'bosun:platform': { values: ['meet', 'zoom'] } },
       },
@@ -127,7 +132,7 @@ export function meetingEvent(kind, { meeting_id, platform, ...data }) {
     featureSet: MEETING_SET,
     eventId: `bosun:${crypto.randomUUID()}`,
     timestamp: new Date().toISOString(),
-    tags: [MEETING_TAGS[kind], `bosun:meeting=${meeting_id}`, `bosun:platform=${platform}`],
+    tags: [MEETING_TAGS[kind], `bosun:meeting=${meeting_id}`, `bosun:platform=${platform}`, ...(data.addressed === true ? ADDRESSED_TAGS : [])],
     origin: { server: 'bosun', source: 'meeting', meeting_id, platform, ...data },
     payload: { content },
   };

@@ -76,6 +76,22 @@ test('direct Meet entry with a share-link modal and a camera problem works in dr
   });
 });
 
+test('direct Meet entry with a microphone problem (no usable audio input) still joins and records', async () => {
+  await withService(async (svc, c, audio) => {
+    const { code, url } = fake.newRoom();
+    fake.set(code, { signedIn: true, direct: true, micProblem: true });
+    const r = await c.call('meeting_join', { url, profile: 'google' });
+    assert.equal(r.isError, false, r.text);
+    const id = r.json().meeting_id;
+    await until(async () => (await status(c, id)).state === 'recording', 15_000);
+    // Nothing was clicked on the microphone: Meet has none to turn on or off.
+    assert.deepEqual(fake.room(code).media.filter((m) => 'mic' in m), []);
+    assert.equal(audio.recorders.length, 1);
+    await c.call('meeting_leave', { meeting_id: id });
+    await c.close();
+  });
+});
+
 test('a host whose in-call microphone stays on is disconnected before chat or recording', async () => {
   await withService(async (svc, c, audio) => {
     const { code, url } = fake.newRoom();

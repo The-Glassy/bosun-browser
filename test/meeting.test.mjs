@@ -582,6 +582,27 @@ test('microphone and camera must be verifiably off, or Bosun does not join', asy
   });
 });
 
+test('a lobby whose microphone toggle says "Microphone problem" (no usable audio input) joins with the microphone off', async () => {
+  await withService(async (svc) => {
+    const c = await connect(svc);
+    const { code, url } = fake.newRoom();
+    fake.set(code, { micProblem: true });
+    const d = await c.call('meeting_join', { url, dry_run: true });
+    assert.equal(d.isError, false, d.text);
+    assert.deepEqual({ microphone: d.json().microphone, camera: d.json().camera }, { microphone: 'no device', camera: 'on' });
+    const r = await c.call('meeting_join', { url });
+    assert.equal(r.isError, false, r.text);
+    const id = r.json().meeting_id;
+    assert.equal(r.json().state, 'waiting');
+    assert.deepEqual(fake.room(code).guest, { name: 'Notetaker', mic: false, cam: false });
+    fake.admit(code);
+    await until(async () => (await status(c, id)).state === 'recording', 15_000);
+    await c.call('meeting_leave', { meeting_id: id });
+    await until(() => svc.manager.used === 0, 10_000);
+    await c.close();
+  });
+});
+
 test('meeting state comes from the page, not from what participants control: names and chat lines', async () => {
   await withService(async (svc, ev) => {
     const c = await connect(svc);
@@ -762,7 +783,7 @@ test('the bot-wall check: Meet\'s refusal page (on Meet, as a heading, invisible
     assert.equal(await wall(page), null);
     await show({ bigChallenge: true }); // a visible challenge on the refusal page: a captcha after all
     assert.equal(await wall(page, { meetHost }), 'captcha');
-    await page.setContent('<h1>Help</h1><p>If you see "You can’t join this video call", try again.</p><iframe src="https://example.com/recaptcha/api2/anchor"></iframe>');
+    await page.setContent('<h1>Help</h1><p>If you see "You can’t join this video call", try again.</p><iframe src="/recaptcha/api2/anchor"></iframe>');
     assert.equal(await wall(page, { meetHost }), 'captcha'); // quoted in text, not Meet's heading (and setContent keeps the URL)
     await c.close();
   });

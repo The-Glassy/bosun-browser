@@ -53,7 +53,45 @@ For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive 
   field in between. A recipe's origin, path, selector, field type and form destinations are checked again in that
   step, and once more before an automatic submit.
 
-### Security review of 0.30 (PR #58)
+### New (opt-in): live transcript through OpenRouter
+
+- The live transcript can run through OpenRouter's speech-to-text endpoint instead of ElevenLabs' realtime
+  socket. Set `OPENROUTER_API_KEY` (used when `ELEVENLABS_API_KEY` is not set) or choose explicitly with
+  `LIVE_TRANSCRIPT_BACKEND=elevenlabs|openrouter`. `OPENROUTER_STT_MODEL` defaults to `elevenlabs/scribe-v2`.
+  Bosun cuts the meeting audio into segments at pauses (`vad_silence_s`, at most 15 s each), sends each with speech
+  in it as a WAV file, and emits the texts as finals in the order they were said, on the same
+  `bosun:meeting-transcript` events, meeting channel and `meeting_transcript`. There are no partials. Measured
+  with English and Ukrainian speech: a final 1.2–1.4 s after the speaker stops.
+- Bosun asks OpenRouter for zero data retention (`provider.zdr`; `OPENROUTER_STT_ZDR=0` turns it off).
+  `meeting_status.live_transcript` reports `backend`, `zero_retention` and `request_s`. 429 and 5xx answers are
+  retried; 400, 401, 402, 403 and 404 stop the transcript with the reason. Sandboxed tenants reach OpenRouter
+  through the worker's provider relay, like ElevenLabs.
+- **Who gets it.** There is no per-tenant list for OpenRouter: once `OPENROUTER_API_KEY` is set, every tenant that
+  can join meetings can use `live_transcript`, within its daily cap (`LIVE_TRANSCRIPT_DAILY_MIN`). That includes a
+  tenant that `ELEVENLABS_TENANTS` or `ELEVENLABS_TENANT_OVERRIDES` denies ElevenLabs: its `live_transcript` was
+  refused before and now runs through OpenRouter. In the tenant sandbox the key and the relay go to the workers of
+  those tenants only. Workers of read-only (`ephemeral`) tenants, and every worker with `FEATURES_MEETINGS=0`,
+  get neither.
+
+### Meetings
+
+- **`chat:addressed`.** A final that names the agent (the join name, the account name the call shows,
+  `name_aliases`) is now also tagged `bosun:addressed` and `chat:addressed`, on the meeting channel and on its
+  `bosun:meeting-transcript` event, so a host's wake policy can wake the agent for it. Meeting chat messages carry
+  the same `addressed: true | false` (the `bosun:meeting-chat` event and `meeting_chat_read`), and an addressed one
+  gets the same two tags. The tags are declared in the `bosun.meeting` tag ontology. Partials and Bosun's own
+  voice are never tagged.
+- `test/meeting-addressed.test.mjs`: the tags on addressed channel finals and transcript events, and chat messages
+  naming the agent by join name and alias in any case, with accents and in a Ukrainian form.
+
+### Meeting fixes
+
+- Meet: a lobby or call whose microphone toggle reads "Microphone problem" (no usable audio input, and no "not found"
+  text on the page) no longer stops `meeting_join` after 10 s with "could not make sure the microphone is off" or
+  "could not confirm the microphone is off after Meet admitted the profile". It counts as no microphone, as "Camera
+  problem" already did for the camera, and a dry run reports `microphone: "no device"`.
+
+### Security review of 0.29 and 0.30 (PRs #56, #58)
 
 - **No PDFs or browser downloads after a recipe or store secret** (`SECRET_EXPORT_BLOCKED`; BA-SEC-01 extended to
   `pdf_save`, inline and stored). The session refuses them from the moment `secret_fill` takes a recipe's value, or
@@ -69,6 +107,8 @@ For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive 
   `Content-Type` is kept.
 - A `fill_form` batch stops when a dialog interrupts it or its tab changes.
 - A `secret_save` that the store target refuses marks nothing: the value is guarded only once the store took it.
+- New guard tests (PR #56): private DNS answers are refused for direct and named sandbox exits, and `/metrics`,
+  `/upload`, `/secret` and `/download` each refuse the other routes' credentials.
 
 ### Behaviour changes
 
