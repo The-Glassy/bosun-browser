@@ -31,6 +31,28 @@ test('browser Origins are refused unless allowed', async () => {
   assert.equal(await expectHttp(svc.wsUrl, { headers: { authorization: `Bearer ${TOKEN}` }, origin: 'https://evil.example' }), 403);
 });
 
+test('HTTP diagnostics and artifact routes enforce their distinct credentials', async (t) => {
+  const metricsToken = 'fixture-metrics-credential';
+  const service = await startBosun({ BOSUN_METRICS_TOKEN: metricsToken, FEATURES_MEETINGS: '0' });
+  t.after(() => service.stop());
+  const base = service.wsUrl.replace(/^ws:/, 'http:');
+  const status = async (path, options) => {
+    const response = await fetch(`${base}${path}`, options);
+    await response.arrayBuffer();
+    return response.status;
+  };
+  const headers = (token) => ({ authorization: `Bearer ${token}` });
+  assert.equal(await status('/health'), 200);
+  assert.equal(await status('/metrics'), 401);
+  assert.equal(await status('/metrics', { headers: headers(TOKEN) }), 401);
+  assert.equal(await status('/metrics', { headers: headers(metricsToken) }), 200);
+  assert.equal(await expectHttp(service.wsUrl, { headers: headers(metricsToken) }), 401);
+  assert.equal(await status('/upload/f0000000000000000', { method: 'PUT' }), 401);
+  assert.equal(await status('/secret/s0000000000000000', { method: 'PUT' }), 401);
+  assert.equal(await status('/download/d0000000000000000'), 401);
+  assert.equal(await status('/unknown'), 426);
+});
+
 test('malformed upgrade request targets do not crash the service', async () => {
   for (const target of ['//[', '/%', '//[::1', '/?token=%zz']) {
     const res = await rawRequest(svc.ws.port, `GET ${target} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`);

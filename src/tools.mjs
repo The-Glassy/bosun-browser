@@ -756,6 +756,8 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
             recipePlace(page, r);
             if (!(await l.evaluate((el) => el.isConnected).catch(() => false))) throw coded('TARGET_CHANGED', 'the field left the page before anything was typed');
             await checkField();
+            // Browser artifacts can contain arbitrary bytes outside the tool result scrubber.
+            s.blockBrowserDownloads = true;
             return v;
           },
           store: true, // guarded in take(), before anything is typed
@@ -939,6 +941,7 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
           try { origin = new URL(s.page.url()).origin; } catch {}
           const saved = await store.save(a.store_target, a.store_key, Buffer.from(value, 'utf8'), { overwrite: a.overwrite ?? false, session: s.id, origin: origin ?? undefined });
           // From here on it is a stored secret: masked in what this session returns, not revealed, not downloaded.
+          s.blockBrowserDownloads = true;
           guard?.add(tenant, s.id, value);
           return ok({ stored: true, ...saved, length, ...hashPrefix(value, length),
             next: 'the value is in the secret store; it was not shown to you and is masked in this session from now on' });
