@@ -9,7 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Tabs } from '../src/tabs.mjs';
 import { buildServer } from '../src/tools.mjs';
-import { connect, startBosun, tmpDir, until, TOKEN, TOKEN_B } from './helpers.mjs';
+import { connect, startBosun, tmpDir, until, TOKEN, TOKEN_B, ENGINE } from './helpers.mjs';
 
 const freshValue = () => randomBytes(18).toString('hex');
 const form = '<form action="/login"><input type="password" id="password"><input id="email"><input hidden type="password" id="hidden"><input id="last"></form>';
@@ -286,7 +286,9 @@ test('a one-time secret_id keeps the session\'s downloads and PDFs (log in, then
   // The PDF is made (its renderer is reached), and what the session returns still masks the typed value.
   s.page.pdf = async () => Buffer.from('%PDF-1.4 fixture');
   const pdf = await c.call('pdf_save', { session });
-  assert.equal(pdf.isError, false, pdf.text);
+  // Camoufox cannot print at all; what matters there is that the refusal is not the export block.
+  if (ENGINE === 'camoufox') assert.match(pdf.text, /needs a Chromium engine/);
+  else assert.equal(pdf.isError, false, pdf.text);
   await s.page.evaluate((v) => { document.title = `echo ${v}`; }, value);
   const read = await c.call('read', { session, mode: 'text' });
   assert.ok(!read.text.includes(value) && /\[masked\]/.test(read.text), 'the one-time value is masked in results');
