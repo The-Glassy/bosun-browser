@@ -15,6 +15,12 @@
   `meeting_status.live_transcript` reports `backend`, `zero_retention` and `request_s`. 429 and 5xx answers are
   retried; 400, 401, 402, 403 and 404 stop the transcript with the reason. Sandboxed tenants reach OpenRouter
   through the worker's provider relay, like ElevenLabs.
+- **Who gets it.** There is no per-tenant list for OpenRouter: once `OPENROUTER_API_KEY` is set, every tenant that
+  can join meetings can use `live_transcript`, within its daily cap (`LIVE_TRANSCRIPT_DAILY_MIN`). That includes a
+  tenant that `ELEVENLABS_TENANTS` or `ELEVENLABS_TENANT_OVERRIDES` denies ElevenLabs: its `live_transcript` was
+  refused before and now runs through OpenRouter. In the tenant sandbox the key and the relay go to the workers of
+  those tenants only. Workers of read-only (`ephemeral`) tenants, and every worker with `FEATURES_MEETINGS=0`,
+  get neither.
 
 ### Meetings
 

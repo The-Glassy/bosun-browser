@@ -311,8 +311,9 @@ export class Meetings {
   // or OpenRouter when that is ElevenLabs and the tenant has no access to the installation ElevenLabs key; null: none.
   liveBackend(tenant) {
     const backend = this.cfg.liveTranscriptBackend;
-    if (backend !== 'elevenlabs' || elevenLabsAllowed(this.cfg, tenant)) return backend || null;
-    return this.cfg.openrouter ? 'openrouter' : null;
+    if (backend === 'elevenlabs' && elevenLabsAllowed(this.cfg, tenant)) return backend;
+    // Also null where this process holds no OpenRouter key (a sandboxed worker that was not handed one).
+    return backend && this.cfg.openrouter ? 'openrouter' : null;
   }
 
   capacity(tenant) {
@@ -1583,7 +1584,9 @@ export class Meetings {
       const rest = named ? msg.text : this.withoutOwn(m, msg.text);
       if (!normalize(rest)) continue;
       // Whether the message names the agent, as a transcript final does (judged on what is not Bosun's own words).
-      const addressed = isAddressed(rest, this.aliases(m, this.settings.effective(m.tenant).values));
+      // Never in the way of the objection check below: settings that cannot be read leave the message unmarked.
+      let addressed = false;
+      try { addressed = isAddressed(rest, this.aliases(m, this.settings.effective(m.tenant).values)); } catch (e) { console.error(`bosun meeting ${m.id}: chat addressed: ${oneLine(e)}`); }
       const entry = { seq: ++m.chatSeq, at: new Date(this.now()).toISOString(), sender: msg.sender || null, text: msg.text, addressed, ...(edited ? { edited: true } : {}) };
       m.chat.push(entry);
       if (m.chat.length > MAX_CHAT) m.chat.shift();

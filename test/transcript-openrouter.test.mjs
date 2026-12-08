@@ -14,6 +14,8 @@ import { OpenRouterTranscript, SpeechSegmenter, wavFile, langCode, OR_PATH, OR_D
 import { TranscriptUsage } from '../src/meetings/transcript.mjs';
 import { parseWav } from '../src/meetings/speech.mjs';
 import { loadConfig } from '../src/config.mjs';
+import { providerTargets, workerConfig } from '../src/tenant-sandbox.mjs';
+import { Meetings } from '../src/meetings/index.mjs';
 import { tonePcm, toneWav } from './fakeelevenlabs.mjs';
 import { tmpDir, until } from './helpers.mjs';
 
@@ -261,6 +263,38 @@ test('config: OPENROUTER_API_KEY, the model, the base URL, zero retention and wh
   assert.throws(() => loadConfig({ LIVE_TRANSCRIPT_BACKEND: 'whisper' }), /must be elevenlabs or openrouter/);
   assert.throws(() => loadConfig({ OPENROUTER_API_KEY: KEY, OPENROUTER_BASE_URL: 'https://example.com' }), /OPENROUTER_BASE_URL must be/);
   assert.throws(() => loadConfig({ OPENROUTER_API_KEY: KEY, OPENROUTER_STT_MODEL: 'scribe' }), /OPENROUTER_STT_MODEL must be/);
+});
+
+test('tenant sandbox: the OpenRouter key and relay go only to workers of tenants that can join meetings', () => {
+  const env = { BROWSER_TOKENS: 'alice:test-token-aaaaaaaaaaaaaaaa,bob:test-token-bbbbbbbbbbbbbbbb,reader:test-token-cccccccccccccccc', BROWSER_TOKEN_POLICIES: 'reader=ephemeral',
+    WS_PORT: '0', OPENROUTER_API_KEY: KEY, ELEVENLABS_API_KEY: 'elevenlabs-key-0123456789', ELEVENLABS_TENANTS: 'alice' };
+  const cfg = loadConfig(env);
+  const services = (c, tenant) => providerTargets(c, tenant).map(([service]) => service);
+  const worker = (c, tenant) => workerConfig(c, tenant, '/state', 'worker-token', null, new Map(), Object.fromEntries(services(c, tenant).map((s) => [s, `/run/bosun/relay/${s}`])), null);
+  const wire = (w) => JSON.stringify(w, (k, v) => (v instanceof Map ? [...v] : v));
+  // A full tenant: the relay and the key (the worker calls OpenRouter itself). ElevenLabs as the operator allows it.
+  assert.deepEqual(services(cfg, 'alice'), ['elevenlabs', 'openrouter']);
+  assert.deepEqual(services(cfg, 'bob'), ['openrouter']);
+  assert.equal(worker(cfg, 'bob').openrouter.apiKey, KEY);
+  assert.equal(worker(cfg, 'bob').elevenlabs, null);
+  // The worker of a tenant denied ElevenLabs transcribes through OpenRouter; the allowed one keeps ElevenLabs.
+  const backend = (w, tenant) => Object.assign(Object.create(Meetings.prototype), { cfg: w }).liveBackend(tenant);
+  assert.equal(backend(worker(cfg, 'bob'), 'bob'), 'openrouter');
+  assert.equal(backend(worker(cfg, 'alice'), 'alice'), 'elevenlabs');
+  // A read-only (ephemeral) tenant has no meeting tools: neither the relay nor the key crosses into its worker.
+  assert.deepEqual(services(cfg, 'reader'), []);
+  assert.equal(worker(cfg, 'reader').openrouter, null);
+  assert.ok(!wire(worker(cfg, 'reader')).includes(KEY));
+  assert.equal(backend(worker(cfg, 'reader'), 'reader'), null);
+  // Meetings off: no provider relay and no provider key for anyone.
+  const off = loadConfig({ ...env, FEATURES_MEETINGS: '0' });
+  assert.deepEqual(services(off, 'alice'), []);
+  assert.equal(worker(off, 'alice').openrouter, null);
+  assert.ok(!wire(worker(off, 'alice')).includes(KEY));
+  // Forced to OpenRouter, a worker without the key has no backend rather than one that sends no key.
+  const forced = loadConfig({ ...env, LIVE_TRANSCRIPT_BACKEND: 'openrouter' });
+  assert.equal(backend(worker(forced, 'reader'), 'reader'), null);
+  assert.equal(backend(worker(forced, 'alice'), 'alice'), 'openrouter');
 });
 
 test('OpenRouter for real: the speech fixture comes back as text', { skip: !process.env.OPENROUTER_API_KEY && 'OPENROUTER_API_KEY not set', timeout: 60_000 }, async () => {

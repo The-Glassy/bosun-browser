@@ -129,6 +129,20 @@ async function withService(fn) {
 }
 const status = async (c, id) => (await c.call('meeting_status', { meeting_id: id })).json();
 
+test('pollChat: speech settings that cannot be read leave a message unmarked, and an objection in it still counts', async () => {
+  const events = [], optouts = [];
+  const queue = [{ id: '1', sender: 'Alex Example', text: "Notetaker, please don't record" }];
+  const m = { id: 'm1', tenant: 'alice', name: 'Notetaker', info: {}, chat: [], chatSeq: 0, chatTexts: new Map(), pendingOwn: [], echoes: new Map(), optOutMode: 'on', optedOut: null, state: 'recording',
+    platform: { drainChat: async () => queue.splice(0) } };
+  const fake = Object.assign(Object.create(Meetings.prototype), { settings: { effective: () => { throw new Error('the speech settings cannot be read (invalid JSON)'); } },
+    now: Date.now, page: async (_m, fn) => fn(null), emit: (_m, k, d) => events.push(d), optOut: async (_m, e) => { optouts.push(e); } });
+  const err = console.error;
+  console.error = () => {};
+  try { await fake.pollChat(m); } finally { console.error = err; }
+  assert.deepEqual(events.map((d) => [d.text, d.addressed]), [["Notetaker, please don't record", false]]);
+  assert.deepEqual(optouts.map((e) => e.text), ["Notetaker, please don't record"]);
+});
+
 test('Meet with live chat bubbles: Bosun keeps recording through its own announcement (default and custom); a participant still opts out', async () => {
   await withService(async (svc, c, ev) => {
     // Also with each of our messages rendered twice (as sent, then confirmed under a new id), as live Meet did.
