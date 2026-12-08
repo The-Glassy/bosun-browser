@@ -75,6 +75,9 @@ const LABEL = {
   micOn: any('^turn on microphone', '^mikrofon (?:aktivieren|einschalten)', '^zapnúť mikrofón', '^увімкнути мікрофон', '^включить микрофон'), // it is off
   camOff: any('^turn off camera', '^kamera (?:deaktivieren|ausschalten)', '^vypnúť kameru', '^вимкнути камеру', '^выключить камеру'),
   camOn: any('^turn on camera', '^kamera (?:aktivieren|einschalten)', '^zapnúť kameru', '^увімкнути камеру', '^включить камеру'),
+  // A device Meet cannot use (none in the container, or none it may open): the toggle becomes "Microphone problem. Show
+  // more info" / "Camera problem. Show more info", with no "not found" text on the page.
+  micUnavailable: any('^microphone problem\\b', '^(?:mikrofonproblem|problem mit dem mikrofon)\\b', '^problém s mikrofónom', '^проблема з мікрофоном', '^проблема с микрофоном'),
   camUnavailable: any('^camera problem\\b', '^(?:kameraproblem|problem mit der kamera)\\b', '^problém s kamerou', '^проблема з камерою', '^проблема с камерой'),
   // Meet names the button after the devices it joins with: with the microphone and camera off (or none found) the
   // accessible name is "Ask to join without microphone & camera" / "Join now without camera", while the visible
@@ -138,7 +141,7 @@ const MEET_DIALOGS = `${DIALOGS}, dialog`;
 const leaveControl = (page) => page.getByRole('button', { name: LABEL.leave, includeHidden: true })
   .and(page.locator(`:not(:is(${MEET_DIALOGS}) *)`));
 const DEVICES = [
-  { what: 'microphone', onLabel: LABEL.micOff, offLabel: LABEL.micOn, missing: TEXT.noMic },
+  { what: 'microphone', onLabel: LABEL.micOff, offLabel: LABEL.micOn, missing: TEXT.noMic, unavailableLabel: LABEL.micUnavailable },
   { what: 'camera', onLabel: LABEL.camOff, offLabel: LABEL.camOn, missing: TEXT.noCamera, unavailableLabel: LABEL.camUnavailable },
 ];
 
@@ -396,13 +399,14 @@ export const meet = {
     const join = await named(await primaryJoin(page)) || await named(await firstVisible(button(page, LABEL.joinToo)))
       || (sw && other ? `"Join here too" under "${await named(other)}" if offered, else "${await named(sw)}"` : await named(sw));
     const t = await pageText(page).catch(() => '');
-    const device = async (offL, onL, missing) => (await visible(button(page, offL)) ? 'off' : await visible(button(page, onL)) ? (missing.test(t) ? 'on (no device found)' : 'on') : missing.test(t) ? 'no device' : 'unknown');
+    const device = async (offL, onL, missing, unavailable) => (await visible(button(page, offL)) ? 'off' : await visible(button(page, onL)) ? (missing.test(t) ? 'on (no device found)' : 'on')
+      : missing.test(t) || await visible(button(page, unavailable)) ? 'no device' : 'unknown');
     return {
       state: s,
       lobby: await meetPrejoin(page),
       join_button: join,
-      microphone: await device(LABEL.micOn, LABEL.micOff, TEXT.noMic),
-      camera: await device(LABEL.camOn, LABEL.camOff, TEXT.noCamera),
+      microphone: await device(LABEL.micOn, LABEL.micOff, TEXT.noMic, LABEL.micUnavailable),
+      camera: await device(LABEL.camOn, LABEL.camOff, TEXT.noCamera, LABEL.camUnavailable),
       challenge: await challengeShown(page),
     };
   },
