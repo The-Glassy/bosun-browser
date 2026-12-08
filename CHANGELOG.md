@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Meeting fixes
+
+- Meet: a lobby or call whose microphone toggle reads "Microphone problem" (no usable audio input, and no "not found"
+  text on the page) no longer stops `meeting_join` after 10 s with "could not make sure the microphone is off" or
+  "could not confirm the microphone is off after Meet admitted the profile". It counts as no microphone, as "Camera
+  problem" already did for the camera, and a dry run reports `microphone: "no device"`.
+
 ## 0.29.0 (2026-12-01)
 
 ### New (opt-in): secret stores
