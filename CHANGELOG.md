@@ -33,6 +33,19 @@
 - `test/meeting-addressed.test.mjs`: the tags on addressed channel finals and transcript events, and chat messages
   naming the agent by join name and alias in any case, with accents and in a Ukrainian form.
 
+### Security
+
+- **Behaviour change: no browser downloads after a recipe or store secret (BA-SEC-01).** A download is raw bytes
+  from the page, outside the masking of tool text and screenshots. A session refuses every browser download from
+  the moment `secret_fill` is about to put a recipe's value into the page, or `secret_save` writes a value to a
+  `store_target`, until the session is closed. A download still running at that moment is cancelled and its file
+  removed. The refusal names neither the file nor its source (`filename: "download"`, reason "browser downloads
+  are unavailable in a session that handled a recipe or store secret"). Downloads that were ready before stay
+  fetchable. Sessions that never use a recipe or a save target download as before. To download after a recipe
+  login, use a persistent profile: log in, close the session, and download in a new session on that profile.
+- New guard tests: private DNS answers are refused for direct and named sandbox exits, and `/metrics`, `/upload`,
+  `/secret` and `/download` each refuse the other routes' credentials.
+
 ### Meeting fixes
 
 - Meet: a lobby or call whose microphone toggle reads "Microphone problem" (no usable audio input, and no "not found"
