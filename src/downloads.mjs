@@ -34,7 +34,7 @@ const SETTLE_MS = 5000; // click waits this long for a download it started to fi
 const GET_IDLE_MS = 60_000; // a GET whose client reads nothing for this long is dropped
 const GET_MAX_MS = 60 * 60_000; // and none may take longer than an hour
 const ID_RE = /^d[0-9a-f]{16}$/;
-const PROTECTED_DOWNLOAD = 'page exports are unavailable in a session that handled a secret';
+const PROTECTED_DOWNLOAD = 'page exports (downloads, PDFs) are unavailable in a session that used a secret recipe or a store save target';
 export function assertPageExport(s) {
   if (s.blockPageExports) throw Object.assign(new Error(PROTECTED_DOWNLOAD), { code: 'SECRET_EXPORT_BLOCKED' });
 }

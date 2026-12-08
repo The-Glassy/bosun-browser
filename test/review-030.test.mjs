@@ -229,12 +229,11 @@ test('protected sessions refuse PDF and browser downloads before producing an ar
   const c = await launch(t, svc);
   const session = await c.open();
   await c.call('navigate', { session, url: origin });
-  const id = await put(c, freshValue());
-  assert.equal((await c.call('fill_form', { session, fields: [{ selector: '#password', secret_id: id }] })).isError, false);
+  assert.equal((await c.call('secret_fill', { session, recipe: 'login' })).isError, false);
   const s = svc.manager.sessions.get(session);
   let printed = false;
   s.page.pdf = () => { printed = true; throw new Error('test renderer was called'); };
-  assert.match((await c.call('pdf_save', { session })).text, /exports are unavailable/);
+  assert.match((await c.call('pdf_save', { session })).text, /exports \(downloads, PDFs\) are unavailable/);
   assert.equal(printed, false);
   assert.equal((await c.call('click', { session, selector: '#get' })).isError, false);
   await until(() => [...svc.manager.downloads.files.values()].some((f) => f.session === session && f.state === 'refused'));
@@ -256,13 +255,46 @@ test('protected sessions refuse PDF and browser downloads before producing an ar
   assert.ok(!(await call('secret_fill', { session: inlineId, recipe: 'login' })).isError);
   const pdf = await call('pdf_save', { session: inlineId });
   assert.equal(pdf.isError, true);
-  assert.match(pdf.content[0].text, /exports are unavailable/);
+  assert.match(pdf.content[0].text, /exports \(downloads, PDFs\) are unavailable/);
   assert.ok(pdf.content.every((part) => part.type === 'text'));
 });
 
-test('a browser download still in progress becomes unavailable if a secret is used', { timeout: 15000 }, async (t) => {
-  const origin = await site(t, (_req, res) => { res.setHeader('content-type', 'text/html'); res.end(form); });
+test('a one-time secret_id keeps the session\'s downloads and PDFs (log in, then download); the value stays masked', async (t) => {
+  const origin = await site(t, (req, res) => {
+    if (req.url === '/download') {
+      res.writeHead(200, { 'content-disposition': 'attachment; filename="invoice.txt"', 'content-type': 'text/plain' });
+      res.end('invoice 42');
+      return;
+    }
+    res.setHeader('content-type', 'text/html');
+    res.end(`${form}<a id="get" href="/download">Download</a>`);
+  });
   const svc = await setup(t, { BROWSER_TENANT_DOWNLOAD_ALLOW: 'alice=127.0.0.1' });
+  const c = await launch(t, svc);
+  const session = await c.open();
+  await c.call('navigate', { session, url: origin });
+  const value = freshValue();
+  assert.equal((await c.call('type', { session, selector: '#password', secret_id: await put(c, value) })).isError, false);
+  assert.equal((await c.call('fill_form', { session, fields: [{ selector: '#last', secret_id: await put(c, freshValue()), allow_non_password: true }] })).isError, false);
+  const s = svc.manager.sessions.get(session);
+  assert.notEqual(s.blockPageExports, true);
+  const clicked = await c.call('click', { session, selector: '#get' });
+  assert.equal(clicked.isError, false, clicked.text);
+  await until(() => [...svc.manager.downloads.files.values()].some((f) => f.session === session && f.state === 'ready'));
+  const file = [...svc.manager.downloads.files.values()].find((f) => f.session === session);
+  assert.equal(file.name, 'invoice.txt');
+  // The PDF is made (its renderer is reached), and what the session returns still masks the typed value.
+  s.page.pdf = async () => Buffer.from('%PDF-1.4 fixture');
+  const pdf = await c.call('pdf_save', { session });
+  assert.equal(pdf.isError, false, pdf.text);
+  await s.page.evaluate((v) => { document.title = `echo ${v}`; }, value);
+  const read = await c.call('read', { session, mode: 'text' });
+  assert.ok(!read.text.includes(value) && /\[masked\]/.test(read.text), 'the one-time value is masked in results');
+});
+
+test('a browser download still in progress becomes unavailable if a recipe secret is used', { timeout: 15000 }, async (t) => {
+  const origin = await site(t, (_req, res) => { res.setHeader('content-type', 'text/html'); res.end(form); });
+  const svc = await setup(t, { ...await localStore(t, origin), BROWSER_TENANT_DOWNLOAD_ALLOW: 'alice=127.0.0.1' });
   const c = await launch(t, svc);
   const session = await c.open();
   await c.call('navigate', { session, url: origin });
@@ -281,7 +313,7 @@ test('a browser download still in progress becomes unavailable if a secret is us
     delete: async () => {},
   });
   await started.promise;
-  assert.equal((await c.call('type', { session, selector: '#password', secret_id: await put(c, freshValue()) })).isError, false);
+  assert.equal((await c.call('secret_fill', { session, recipe: 'login' })).isError, false);
   finished.resolve(null);
   await pending;
   const record = [...downloads.files.values()].find((f) => f.session === session);

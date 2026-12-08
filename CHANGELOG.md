@@ -6,16 +6,22 @@
 
 For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive visits, meetings) are unchanged.
 
-- **`handle_dialog { session, accept, prompt_text? }`.** A JavaScript dialog (alert, confirm, prompt, beforeunload)
-  waits for an answer instead of being dismissed at once by the driver. The call during which it opened returns it
-  (`{dialog: {tab, type, message, default_value?, dismissed_in_sec}}`); otherwise it is a notice in the session's
-  next result. Page tools on its tab are refused with `DIALOG_OPEN` until it is answered. Unanswered, it is
-  dismissed after `DIALOG_TIMEOUT_SEC` (default 30) and reported. During a handoff, dialogs are still dismissed at once.
+- **`handle_dialog { session, accept, dialog_id?, prompt_text? }`.** A JavaScript dialog (alert, confirm, prompt,
+  beforeunload) waits for an answer instead of being answered at once by the driver. The call during which it
+  opened returns it (`{dialog: {tab, dialog_id, type, message, default_value?, untrusted, dismissed_in_sec}}`);
+  otherwise it is a notice in the session's next result. Page tools on its tab are refused with `DIALOG_OPEN` until
+  it is answered. `prompt_text` needs the reported `dialog_id`, and `accept: true` without one does not accept a
+  dialog that was not shown to the caller yet: it returns that dialog instead. Unanswered, a dialog is dismissed
+  after `DIALOG_TIMEOUT_SEC` (default 30) and reported; a `beforeunload` prompt is accepted then, so the navigation
+  goes on. During a handoff and while a macro runs, dialogs are answered at once as before 0.30 (dismissed; a
+  `beforeunload` prompt accepted). Dialog texts are masked like `read` text and marked `untrusted`.
 - **`tabs { session, action: list|select|close, index? }`.** Popups and `target=_blank` pages become tabs of the
   session (reported as notices; the selection does not move by itself). Page tools act on the selected tab, and so
   does a handoff; during a handoff a popup of the handed-over tab is followed by the live view, and its closing hands
-  the view back. Cap: `MAX_TABS_PER_TENANT` (new, 8) across a tenant's agent sessions (`MAX_PAGES_PER_SESSION`
-  still applies to keepalive and meeting sessions). Masking, the handoff scrub and the post-handoff credential
+  the view back. Cap: `MAX_TABS_PER_TENANT` (new; 8, or `MAX_SESSIONS_PER_TENANT` if that is larger) across a
+  tenant's agent sessions. Every session holds one slot, so `session_open` is refused when none is free; a tab a
+  page opens never takes the last free slot while the tenant may still open a session. `MAX_PAGES_PER_SESSION` no
+  longer applies to agent sessions (it still does to keepalive and meeting sessions). Masking, the handoff scrub and the post-handoff credential
   clearing cover every tab; a handoff is refused while any tab has a dialog open.
 - **`fill_form { session, fields: [{target, value | secret_id}] }`.** Text fields, `<select>`, checkboxes and
   switches, radio buttons (a hidden styled checkbox through its label), in order; stops at the first failure and
@@ -43,11 +49,45 @@ For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive 
   waited for 5 s at most (it was 15 s), then refused.
 - A secret typed with `secret_id` is masked in this session's results from the moment it is taken, before it is
   typed: a page that echoes it at once (a dialog, a console line, a GET URL) shows `[masked]`.
+- The last check of the field and the write are one step in the page, so a page cannot swap, hide or retarget the
+  field in between. A recipe's origin, path, selector, field type and form destinations are checked again in that
+  step, and once more before an automatic submit.
+
+### Security review of 0.30 (PR #58)
+
+- **No PDFs or browser downloads after a recipe or store secret** (`SECRET_EXPORT_BLOCKED`; BA-SEC-01 extended to
+  `pdf_save`, inline and stored). The session refuses them from the moment `secret_fill` takes a recipe's value, or
+  `secret_save` has written to a `store_target`, until it is closed. A download still running then is cancelled.
+  A one-time `secret_id` typed outside a recipe does not block exports: that class of value is not held back from
+  the caller (`secret_save` reads it out of the field by design), and logging in and then downloading is what
+  downloads are for. It stays masked in results and in the PDF.
+- A handoff's live view no longer follows a popup before the popup is scrubbed of store-filled values. A handoff is
+  refused while a dialog is open or closing in any tab, or if the tabs change while it is prepared ("the tabs
+  changed during handoff preparation; try again"), and after a store secret shorter than 3 characters was used.
+- Console messages, request URLs and dialog texts are masked before they are cut, and an oversized value is
+  dropped whole. URL credentials and credential-like query parameters are masked; only the media type of
+  `Content-Type` is kept.
+- A `fill_form` batch stops when a dialog interrupts it or its tab changes.
+- A `secret_save` that the store target refuses marks nothing: the value is guarded only once the store took it.
 
 ### Behaviour changes
 
 - A page's JavaScript dialogs in agent sessions are no longer dismissed at once (see above); a flow that relied on
-  the automatic dismissal now gets `DIALOG_OPEN` until it answers or `DIALOG_TIMEOUT_SEC` passes.
+  the automatic dismissal now gets `DIALOG_OPEN` until it answers or `DIALOG_TIMEOUT_SEC` passes. Macros and
+  handoffs are not affected: dialogs are answered at once there, as before.
+- **Secret fills set the value instead of typing it.** `type` with `secret_id`, `fill_form` with `secret_id` and
+  `secret_fill` set the field's value and send it an `input` event (`inputType` `insertText`) and a `change` event.
+  Before, the value was typed through the page's keyboard (trusted `beforeinput` and `input`, and `change` on blur).
+  Pages that bind on `input` or `change` work as before; a page that requires trusted events or key events may not
+  take the value. Check each login a tenant relies on after upgrading. `type` and `fill_form` without `secret_id`
+  are unchanged.
+- **Downloads after a recipe or store secret are refused** for the rest of the session (see above). To download
+  after a recipe login, use a persistent profile: log in, close the session, and download in a new session on that
+  profile.
+- A result of a tool that takes `session` can carry a second text part, `{"notices": [...]}`. A client that joins
+  all text parts before parsing JSON must parse the first part only.
+- `sessions` reports the selected tab's URL with credential-like query parameters masked.
+- The log line for a typed secret no longer names the secret id (`bosun: secret of tenant … typed in session …`).
 - `type` with `secret_id` refuses a field that is only there hidden after 5 s (it used to wait up to 15 s for it to
   be shown).
 

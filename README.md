@@ -150,8 +150,8 @@ for host requirements, egress, and the `bosun migrate-data` command.
 | `MAX_SESSIONS_PER_TENANT` | `MAX_SESSIONS` | |
 | `IDLE_TIMEOUT_SEC` | 900 | close sessions unused this long (`0` = never; a session in handoff is never idle) |
 | `MAX_PAGES_PER_SESSION` | 5 | popups beyond this are closed (sessions Bosun opens itself: keepalive visits, meetings) |
-| `MAX_TABS_PER_TENANT` | 8 | tabs the sessions a tenant opened with `session_open` may have together (every session counts at least one); more are closed as they open |
-| `DIALOG_TIMEOUT_SEC` | 30 | how long a JavaScript dialog waits for `handle_dialog` before it is dismissed (1–600) |
+| `MAX_TABS_PER_TENANT` | 8, or `MAX_SESSIONS_PER_TENANT` if that is larger | tabs the sessions a tenant opened with `session_open` may have together (every session counts at least one, so a value below the session cap limits the sessions); a tab a page opens beyond it is closed at once, and such tabs never take the last free slot while the tenant may still open a session |
+| `DIALOG_TIMEOUT_SEC` | 30 | how long a JavaScript dialog waits for `handle_dialog` before it is dismissed (a `beforeunload` prompt: accepted) (1–600) |
 | `SESSION_COOKIES_MAX_AGE_DAYS` | `30` | maximum age of a saved session-cookie snapshot (1–3650 days); older files are deleted on open |
 | `KEEPALIVE` | `1` | `0` = don't run scheduled keepalive visits (schedules are kept) |
 | `TZ` | `Europe/Vienna` | time zone for keepalive quiet hours and transcript quotas |
@@ -379,7 +379,7 @@ visits, meetings) are unchanged: their popups beyond the cap are closed and dial
 
 **Notices.** What happens on the page between calls is reported in the next result of the session, as one more text
 part `{"notices": [...]}`: `tab_opened` (index, url, opened_by), `tab_closed` (and which tab is selected now, or why
-a tab was closed at once), `dialog_opened`, `dialog_dismissed` (with the reason).
+a tab was closed at once), `dialog_opened`, `dialog_dismissed` and `dialog_accepted` (with the reason).
 
 **Dialogs.** An `alert`, `confirm`, `prompt` or `beforeunload` dialog waits for `handle_dialog { session, accept,
 dialog_id?, prompt_text? }` (accept true = OK, false = Cancel; a prompt without `prompt_text` gets its default). A call during
@@ -387,17 +387,23 @@ which the page opens one (a `click` on a button that asks "Are you sure?") answe
 default_value?, dismissed_in_sec}, url, note}` instead of its usual result; what it started finishes once the dialog
 is answered (a step it has not reached yet is not done: its call is over). Page tools on that tab are refused with
 `DIALOG_OPEN` until then; `tabs`, `handle_dialog`, `sessions` and the logs still work. A handoff is refused while a
-dialog is open in any tab of the session. A dialog nobody answers within `DIALOG_TIMEOUT_SEC` (30 s) is dismissed and reported. During
-a human handoff dialogs are dismissed at once and unread (the live view does not show them, and they may echo what
-the person types), as before. Messages and defaults are masked and tagged `untrusted: true`. Supply the reported
-`dialog_id` when entering `prompt_text` to bind the answer to that exact dialog.
+dialog is open in any tab of the session. A dialog nobody answers within `DIALOG_TIMEOUT_SEC` (30 s) is dismissed and
+reported. A `beforeunload` prompt ("Leave this page?") is the exception: unanswered, it is accepted, so the
+navigation that raised it goes on, as it did before 0.30. During a human handoff dialogs are answered at once and
+unread (the live view does not show them, and they may echo what the person types): dismissed, and a `beforeunload`
+prompt accepted, so the person can leave the page. The same holds while a macro runs, whose steps cannot answer a
+dialog. Messages and defaults are masked like `read` text (the session's secrets and the page's sensitive field
+values as they were when the call started) and tagged `untrusted: true`. Supply the reported `dialog_id` when
+entering `prompt_text` to bind the answer to that exact dialog. `accept: true` without `dialog_id` answers the dialog
+you were shown; one that was not shown to you yet (it opened between calls) is returned instead of being accepted.
 
 **Tabs.** A page that opens a tab (popup, `target=_blank`) adds it to the session; the selection stays where it is.
 `tabs { session }` lists them (index, url, title, selected, opened_by, dialog); `tabs { action: "select", index }`
 makes every page tool (and a later handoff) act on that tab; `tabs { action: "close", index }` closes one (the last
 one goes with `session_close`). When the selected tab closes (the page calls `window.close()`), the tab that opened
 it is selected, else the newest. At most `MAX_TABS_PER_TENANT` (8) tabs across a token's sessions; more are closed as
-they open, with a notice. Opening a session reserves one of those tab slots. Masking (read, screenshot, the handoff
+they open, with a notice. Opening a session reserves one of those tab slots, and a tab a page opens never takes the
+last free slot while the token may still open a session. Masking (read, screenshot, the handoff
 scrub of store-filled values, the clearing of credential fields after a handoff) covers every tab. While a human has
 the session, a popup the handed-over tab opens (a "Sign in with …" window) is selected and the live view moves to it;
 when it closes, the view goes back.
@@ -417,8 +423,10 @@ route. Open the page in a chromium session instead. Sensitive fields and secret 
 not block it), so it is neither visible nor extractable from the PDF; a document title and link targets that hold
 one are masked too; the page's own styles, title and links are restored afterwards. Like screenshot masking, the mark
 errs on the safe side: a secret in the page's `<title>` covers the whole page.
-A session that has typed or saved a protected secret refuses PDFs and browser downloads for the rest of that
-session. This applies to every tab and to both inline and stored PDF outputs.
+A session that used a secret recipe (`secret_fill`) or saved a value to a store target refuses PDFs and browser
+downloads for the rest of that session (`SECRET_EXPORT_BLOCKED`). This applies to every tab and to both inline and
+stored PDF outputs. A one-time secret typed with `secret_id` outside a recipe does not: it is masked in the PDF and
+in results as before, and the session keeps its downloads (log in, then download).
 A full-policy token gets the file like a download (`download_id`, `download_get`, the download TTL and quota,
 `DOWNLOAD_MAX_BYTES`), also without download hosts; an ephemeral token gets it in the result as an embedded
 `application/pdf` resource (up to 5 MB) and nothing is written to disk.
@@ -529,10 +537,13 @@ type { session, selector: "#password", secret_id: "s9c…", submit: true }
   that submits with GET); later results (`read`, `navigate`, `sessions`, …) return the page's URL and title as they
   are, so a page that puts the secret there shows it to the agent from then on.
 - **One element.** The type check, the masking mark and the fill all go to the element found first; a page that
-  swaps the field for another one before the fill gets nothing typed. The fill types through the page's keyboard,
-  so a page can still move the focus while it runs. If the checked field didn't get the secret, the call fails and Bosun
-  leaves the page (`about:blank`), so nothing on it can show the secret to a later `read` or `screenshot`; if it
-  did, every field that holds it is masked.
+  swaps the field for another one before the fill gets nothing typed. Since 0.30 the last check and the write are
+  one step in the page: Bosun sets the field's value and then sends it an `input` event (`inputType` `insertText`)
+  and a `change` event, as a password manager does. Before 0.30 the value was typed through the page's keyboard.
+  The events are not trusted (`isTrusted` is false) and there are no key events, so a page that insists on real
+  keystrokes may not take the value. If the checked field didn't keep the secret (the page moved it on `input`),
+  the call fails and Bosun leaves the page (`about:blank`), so nothing on it can show the secret to a later `read`
+  or `screenshot`; if it did, every field that holds it is masked.
 - **Password fields only, unless you say otherwise.** The field must be an `<input type=password>`. For an OTP, an
   e-mail address or a user name pass `allow_non_password: true`; any text `<input>` or `<textarea>` then takes it.
   Checkboxes, buttons, file inputs and non-inputs are refused. A refusal before the fill leaves the secret unused.

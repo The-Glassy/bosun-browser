@@ -173,25 +173,37 @@ export class Tabs {
 
   log(t, x) { t.console.push({ seq: ++this.consoleSeq, at: Date.now(), tab: t.id, ...x }); }
 
-  // A dialog waits for handle_dialog (or dialogTimeoutMs, then it is dismissed). One a page opens while a human has
-  // the session (handoff) is dismissed at once, as before 0.30: the live view does not show the browser's dialogs.
+  // A dialog waits for handle_dialog (or dialogTimeoutMs). Where nobody can answer one it is answered at once, as the
+  // driver did before 0.30 (atOnce): while a human has the session (the live view does not show the browser's
+  // dialogs) and while a macro runs (its steps cannot answer one).
   onDialog(t, page, d) {
-    const dismiss = () => d.dismiss().catch(() => {});
-    if (this.s.disposed || t.page !== page || t.dialog) return dismiss();
     let type = 'alert';
     try { type = d.type(); } catch {}
+    // The driver's own answer: a page's "leave this page?" prompt is accepted, so the navigation or close that
+    // raised it goes on (dismissing it would keep a person or a macro on the page for good); anything else is dismissed.
+    const leave = type === 'beforeunload';
+    const atOnce = () => { (leave ? d.accept() : d.dismiss()).catch(() => {}); };
+    if (this.s.disposed || t.page !== page || t.dialog) return atOnce();
     if (this.s.handoff) {
       // What a dialog says while a human works may be what they typed: neither its text nor its default is kept.
-      dismiss();
-      this.notice({ event: 'dialog_dismissed', tab: t, type, reason: 'a human had the session (handoff): dialogs are dismissed then, unread' });
+      atOnce();
+      this.notice({ event: leave ? 'dialog_accepted' : 'dialog_dismissed', tab: t, type,
+        reason: `a human had the session (handoff): ${leave ? 'a leave prompt is accepted then, so the page could be left' : 'dialogs are dismissed then, unread'}` });
       return;
     }
     let message = '', def = '';
     try { message = d.message(); if (type === 'prompt') def = d.defaultValue(); } catch {}
     const shown = (v, max) => clip(this.safeText(v, t.values), max);
     const info = { type, message: shown(message, DIALOG_TEXT_MAX), ...(type === 'prompt' ? { default_value: shown(def, 200) } : {}), untrusted: true };
+    if (this.s.macroRun) {
+      atOnce();
+      this.notice({ event: leave ? 'dialog_accepted' : 'dialog_dismissed', tab: t, ...info,
+        reason: `a macro was running: ${leave ? 'a leave prompt is accepted then' : 'dialogs are dismissed then'} (macro steps cannot answer one)` });
+      return;
+    }
     const x = t.dialog = { id: ++this.dialogSeq, d, info, at: Date.now(), reported: false };
-    x.timer = setTimeout(() => this.settle(t, x, false, null, 'timeout'), this.dialogTimeoutMs);
+    // Unanswered: dismissed, but a leave prompt accepted (the navigation the agent asked for goes on, as before 0.30).
+    x.timer = setTimeout(() => this.settle(t, x, leave, null, 'timeout'), this.dialogTimeoutMs);
     x.timer.unref?.();
     this.notice({ event: 'dialog_opened', tab: t, dialog: x });
     for (const w of [...t.waiters]) w(x);
@@ -204,6 +216,17 @@ export class Tabs {
     return { promise, cancel: () => t.waiters.delete(fn) };
   }
 
+  // The sensitive field values of tab t's page as they are now (what read masks), for the text of a dialog the page
+  // may open next: once it is open the page answers nothing. Kept as they were when the page does not answer in time.
+  async refresh(t, ms = 1000) {
+    if (!t || t.dialog || t.answering || !this.open.includes(t)) return;
+    const page = t.page;
+    let timer;
+    const v = await Promise.race([sensitiveValues(page).catch(() => null), new Promise((r) => { timer = setTimeout(() => r(null), ms); })]);
+    clearTimeout(timer);
+    if (v && t.page === page) t.values = v;
+  }
+
   // Answers dialog x of tab t (once). why: 'agent' (handle_dialog), 'timeout', 'replaced', 'closed'.
   async settle(t, x, accept, text, why) {
     if (t.dialog !== x) return false;
@@ -214,7 +237,10 @@ export class Tabs {
       if (accept) await x.d.accept(x.info.type === 'prompt' ? (text ?? x.d.defaultValue()) : undefined);
       else await x.d.dismiss();
     } catch {} finally { t.answering--; }
-    if (why === 'timeout') this.notice({ event: 'dialog_dismissed', tab: t, dialog_id: x.id, ...x.info, reason: `nobody answered it within ${Math.round(this.dialogTimeoutMs / 1000)} s (handle_dialog)` });
+    if (why === 'timeout') {
+      this.notice({ event: accept ? 'dialog_accepted' : 'dialog_dismissed', tab: t, dialog_id: x.id, ...x.info,
+        reason: `nobody answered it within ${Math.round(this.dialogTimeoutMs / 1000)} s (handle_dialog)${accept ? ': a leave prompt is accepted then' : ''}` });
+    }
     return true;
   }
 
@@ -258,7 +284,7 @@ export class Tabs {
         out.push({ event: 'tab_opened', tab: this.indexOf(t), ...(url ? { url: this.safeUrl(url) } : {}), ...(t.opener && this.byId(t.opener) ? { opened_by: this.indexOf(this.byId(t.opener)) } : {}), next: `tabs { action: "select", index: ${this.indexOf(t)} } to work in it` });
       } else if (n.event === 'tab_closed') {
         out.push({ event: 'tab_closed', ...(n.url ? { url: this.safeUrl(n.url) } : {}), ...(n.selected ? { selected: where(n.selected) } : {}), ...(n.reason ? { reason: n.reason } : {}) });
-      } else if (n.event === 'dialog_dismissed') {
+      } else if (n.event === 'dialog_dismissed' || n.event === 'dialog_accepted') {
         const { event, tab, ...rest } = n;
         if (rest.message !== undefined) rest.message = clip(this.safeText(rest.message, tab.values), DIALOG_TEXT_MAX);
         if (rest.default_value !== undefined) rest.default_value = clip(this.safeText(rest.default_value, tab.values), 200);

@@ -331,7 +331,7 @@ export class SessionManager {
   // session (handoff), a tab the handed-over tab opens is selected, and the live view follows it.
   onTab(s, page) {
     if (s.replacing || s.disposed || s.tabs.of(page)) return;
-    const why = this.tabRoom(s.tenant);
+    const why = this.tabRoom(s.tenant, { popup: true });
     if (why) {
       Promise.race([page.close({ runBeforeUnload: false }), sleep(5000)]).catch(() => {}).then(() => {
         if (!page.isClosed() && !s.disposed) this.dispose(s, 'tab-cap-close-failed');
@@ -350,11 +350,17 @@ export class SessionManager {
     }, () => {});
   }
 
-  // Why the session may not have another tab, or null.
-  tabRoom(tenant) {
-    let n = this.tabOpens.get(tenant) ?? 0;
-    for (const x of this.sessions.values()) if (x.tenant === tenant && x.tabs) n += x.tabs.count;
-    if (n >= this.cfg.maxTabsPerTenant) return `this token's agent sessions have reached ${n} tabs (MAX_TABS_PER_TENANT); close a tab or session`;
+  // Why the tenant's agent sessions may not have another tab, or null. popup: a tab a page opened. Those never take
+  // the last free slot while the tenant may still open a session, so a page that opens popups cannot by itself keep
+  // the tenant from opening its next session. A session's first tab takes any free slot.
+  tabRoom(tenant, { popup = false } = {}) {
+    let n = this.tabOpens.get(tenant) ?? 0, sessions = n;
+    for (const x of this.sessions.values()) if (x.tenant === tenant && x.tabs) { n += x.tabs.count; sessions++; }
+    const sessionCap = policyOf(this.cfg, tenant) === 'ephemeral' ? this.cfg.ephemeralMaxSessions : this.cfg.maxSessionsPerTenant;
+    const kept = popup && sessions < sessionCap ? 1 : 0;
+    if (n + kept >= this.cfg.maxTabsPerTenant) {
+      return `this token's agent sessions have reached ${n} tabs (MAX_TABS_PER_TENANT ${this.cfg.maxTabsPerTenant}${kept ? '; the last one is kept for a session it may still open' : ''}); close a tab or session`;
+    }
     return null;
   }
 
@@ -687,6 +693,8 @@ export class SessionManager {
           const cleared = await Promise.race([Promise.all(pages.map((p) => clearSensitive(p))).then(() => true, () => false), sleep(5000).then(() => false)]);
           if (!cleared || (s.tabs && s.tabs.pages().some((p) => !pages.includes(p)))) throw new Error('could not clear credential fields');
         }
+        // What the person typed stays masked in a dialog the page opens later (tabs.mjs refresh).
+        if (s.tabs && !s.disposed) await Promise.all(s.tabs.open.map((t) => s.tabs.refresh(t)));
         end(status);
         return status;
       }).catch(async () => {

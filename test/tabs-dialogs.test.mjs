@@ -132,7 +132,8 @@ test('dialogs: alert, confirm, prompt are held for handle_dialog; page tools wai
 
 test('tabs: a page opens tabs, the session follows them; select, close, caps; closing the selected one hands the selection back', { timeout: 120_000 }, async (t) => {
   const site = await startSite();
-  const svc = await startBosun({ MAX_TABS_PER_TENANT: '4' });
+  // The session cap equals the sessions these subtests open, so no tab slot is kept back for a further session.
+  const svc = await startBosun({ MAX_TABS_PER_TENANT: '4', MAX_SESSIONS_PER_TENANT: '2' });
   t.after(async () => { await svc.stop(); await site.close(); });
   const c = await connect(svc);
   const s = await c.open();
