@@ -33,6 +33,14 @@ function inPage(subject, options) {
   const formatRE = new RegExp(formats, 'g');
   const normalizeHint = (v) => `${v} ${v.replace(/([a-z])([A-Z])/g, '$1 $2')}`.replace(/[_\-.[\]]+/g, ' ');
   const text = (el) => el?.textContent || '';
+  const labelText = (label, el) => {
+    if (el.localName !== 'select' || !label?.contains(el)) return text(label);
+    // A wrapping label includes the select's options in textContent.
+    if (label === el) return '';
+    const copy = label.cloneNode(true);
+    for (const select of copy.querySelectorAll('select')) select.remove();
+    return text(copy);
+  };
   // Read the native association, bypassing an own `labels` property shadowed by a component.
   // Preserve custom widget hints too; an actual native control's failed inspection fails closed.
   const labelTypes = { input: HTMLInputElement, textarea: HTMLTextAreaElement, select: HTMLSelectElement,
@@ -82,10 +90,10 @@ function inPage(subject, options) {
   const hints = (el) => {
     const root = el.getRootNode();
     const byId = (id) => root.getElementById?.(id) || document.getElementById(id);
-    const by = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map((id) => text(byId(id)));
+    const by = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map((id) => labelText(byId(id), el));
     const data = [...el.attributes].filter((a) => a.name.startsWith('data-') && !a.name.startsWith('data-bosun-')).flatMap((a) => [a.name.slice(5), a.value]);
     return re.test(normalizeHint([el.getAttribute('name'), el.id, el.getAttribute('autocomplete'), el.getAttribute('aria-label'), el.getAttribute('placeholder'),
-      ...labelsOf(el).map(text), ...by, ...data].filter(Boolean).join(' ')));
+      ...labelsOf(el).map((label) => labelText(label, el)), ...by, ...data].filter(Boolean).join(' ')));
   };
   const matches = (v, entropy) => {
     const found = [...v.matchAll(formatRE)].map((m) => m[0]);
@@ -109,6 +117,7 @@ function inPage(subject, options) {
   };
   const out = new Set();
   const candidates = [];
+  const credentialSelects = new WeakSet();
   const roots = [document];
   for (let i = 0; !unmasked && i < roots.length; i++) {
     const root = roots[i];
@@ -121,12 +130,16 @@ function inPage(subject, options) {
     for (const el of root.querySelectorAll('*')) {
       if (el.shadowRoot) roots.push(el.shadowRoot);
       if (op === 'unmark') { el.removeAttribute(attr); continue; }
-      const field = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
+      const select = el instanceof HTMLSelectElement;
+      const field = select || el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
       if (field && el.type === 'password') seen.add(el);
       if (op === 'note') continue;
-      const label = el.closest('label,h1,h2,h3,h4,h5,h6,legend,button,script,style,template') || labelled(el);
-      const valueElement = field || (!label && (el.matches('code,pre,output,[readonly],[aria-readonly=true],[contenteditable],[value],[data-value],[role=textbox]') || !el.children.length));
-      let sensitive = valueElement && (seen.has(el) || el.matches(css) || hints(el));
+      // Options inherit credential status from their own select. Format matching below still scans them.
+      const option = !field && el.closest('option');
+      const label = !option && (el.closest('label,h1,h2,h3,h4,h5,h6,legend,button,script,style,template') || labelled(el));
+      const valueElement = !option && (field || (!label && (el.matches('code,pre,output,[readonly],[aria-readonly=true],[contenteditable],[value],[data-value],[role=textbox]') || !el.children.length)));
+      let sensitive = option ? credentialSelects.has(option.closest('select')) : valueElement && (seen.has(el) || el.matches(css) || hints(el));
+      if (select && sensitive) credentialSelects.add(el);
       // A reveal widget may name its wrapper, with the actual value in a hidden/readonly child.
       if (!sensitive && valueElement && !field) {
         for (let p = el.parentElement; p && !p.matches('body,html,form'); p = p.parentElement) {
@@ -136,13 +149,17 @@ function inPage(subject, options) {
         if (sensitive && /^(?:(?:your|new|personal|access|feed|client|private|api|copy|show|reveal)\s+)*(?:token|secret|key|password|passcode|otp|pin)\s*:?$/i.test(text(el).trim())) sensitive = false;
       }
       const value = field ? el.value : el.getAttribute('value') ?? el.getAttribute('data-value') ?? text(el);
-      const entropy = valueElement && (field || el.matches('code,pre,[readonly],[aria-readonly=true]'));
+      const entropy = valueElement && !select && (field || el.matches('code,pre,[readonly],[aria-readonly=true]'));
       const content = text(el);
       const found = [...new Set([...matches(value, entropy), ...(value !== content ? matches(content, entropy) : [])])];
       // Accessibility names/values and links can contain a secret even if there is no visible text node.
       const attrFound = [...el.attributes].flatMap((a) => matches(a.value, false));
       for (const v of [...found, ...attrFound]) out.add(v);
       if (sensitive && value) out.add(value);
+      if (sensitive && option === el) {
+        if (content) out.add(content);
+        if (el.label) out.add(el.label);
+      }
       if (op === 'mark') candidates.push({ el, value: `${value}\n${content}`, sensitive, attrFound });
       else if (op === 'clear' && field && (sensitive || found.length) && el.value) {
         el.value = '';
@@ -216,7 +233,8 @@ export const clearSensitive = (page) => scan(page, 'clear');
 // Read visible text, including when the selected root itself is hidden (innerText would fall back to
 // textContent there). Skip aria-hidden reveal copies too. Redact before truncating in the browser so a cut
 // through the middle of a token cannot expose its leading characters.
-export const readText = (root, max, values, singleFrameOnly = false, unmasked = false) => root.evaluate(inPage, { ...scanOptions('text'), max, values, singleFrameOnly, unmasked }, { timeout: 15000 });
+export const readText = (root, max, values, singleFrameOnly = false, unmasked = false, timeout = 15_000) =>
+  root.evaluate(inPage, { ...scanOptions('text'), max, values, singleFrameOnly, unmasked }, { timeout });
 
 // Remember the inputs that are type=password right now (in Bosun's evaluation world), so they stay sensitive if
 // they are later switched to type=text. Polled while a human has the tab.

@@ -99,6 +99,7 @@ const show = (t) => (t.role ? `role ${t.role}${t.name ? ` named "${t.name}"` : '
 // Finding an element and making it ready (visible, enabled, not covered) share this time; the action itself gets at
 // least a second of it.
 const FIND_MS = 15000;
+const READ_MS = 45_000;
 const left = (until, min = 1000) => Math.max(min, until - Date.now());
 
 // A call that ran out of time (its handler still going) does nothing more on the page.
@@ -710,12 +711,12 @@ export function buildServer({ manager, owner, tenant, cfg, policy = 'full', conn
           const nodes = await countNodes(s.page, cfg.maxDomNodes);
           if (nodes > cfg.maxDomNodes) throw new Error(`page has more than ${cfg.maxDomNodes} elements (frames and shadow roots included); read a part of it with selector, or use mode text`);
         }
-        out = await (a.selector ? root.ariaSnapshot({ mode: 'ai', timeout: 15000 }) : s.page.ariaSnapshot({ mode: 'ai', timeout: 15000 }));
+        out = await (a.selector ? root : s.page).ariaSnapshot({ mode: 'ai', timeout: READ_MS });
         total = out.length;
         if (!reveal) values = await sensitiveValues(s.page);
       } else {
         if (!reveal) values = await sensitiveValues(s.page);
-        [total, out] = await readText(root, guarded ? Number.MAX_SAFE_INTEGER : max, guarded && !reveal ? [...values, ...guarded.values] : values, false, reveal);
+        [total, out] = await readText(root, guarded ? Number.MAX_SAFE_INTEGER : max, guarded && !reveal ? [...values, ...guarded.values] : values, false, reveal, READ_MS);
       }
       if (!reveal) out = maskText(out, values);
       if (guarded) out = guard.scrub(tenant, out);
