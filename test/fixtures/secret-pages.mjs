@@ -8,6 +8,14 @@ export const ENTROPY = 'aQ7mZ2vL9xT4pR8nK1cW6hF3jY5sD0uB';
 export const HEX = '8a4d19fc027b63e5d6a03f9c7e215b48';
 export const LONG_WORD = 'pneumonoultramicroscopicsilicovolcanoconiosis';
 export const URL = `https://example.test/docs/${ENTROPY}?view=overview`;
+const dropdownPassword = 'fixture-password-53';
+const dropdownOtp = '739126';
+const dropdownToken = 'opaque-token-fixture';
+const credentialOptionValue = 'credential-option-value';
+const credentialOptionLabel = 'credential option label';
+const credentialOptionText = 'Private credential source';
+const dropdownCredentials = [dropdownPassword, dropdownOtp, dropdownToken, credentialOptionValue, credentialOptionLabel, credentialOptionText];
+export const DROPDOWN_SECRETS = [...dropdownCredentials, PAT];
 
 export const pages = {
   '/gitlab': `<title>GitLab Personal Access Tokens</title>
@@ -36,4 +44,22 @@ Zml4dHVyZS1wcml2YXRlLWtleS1ib2R5
   '/entropy': `<title>Entropy</title><input value="${ENTROPY}"><code id="random">${ENTROPY}</code>
     <pre id="hex">${HEX}</pre><div id="readonly" aria-readonly="true">${ENTROPY}</div>
     <code id="url">https://example.test/?token=${ENTROPY}</code><p>Mirror: ${ENTROPY}</p>`,
+  '/dropdown-codes': `<title>Aircraft and aerodrome codes</title>
+    <section id="password-settings">
+      <label for="aircraft">Aircraft</label>
+      <select id="aircraft">
+        <option value="HB-KFA">HB-KFA</option>
+        <optgroup label="Other codes"><option value="LSZB">LSZB</option><option value="D-EABC">D-EABC</option></optgroup>
+        <option value="${PAT}">${PAT}</option>
+      </select>
+      <input type="password" value="${dropdownPassword}">
+      <input autocomplete="one-time-code" value="${dropdownOtp}">
+      <input name="access_token" value="${dropdownToken}">
+    </section>
+    <label>Reference <select><option value="${ENTROPY}">PIN</option></select></label>
+    <p>Reference value: ${ENTROPY}</p>
+    <label>Credential source <select name="api_key">
+      <option value="${credentialOptionValue}" label="${credentialOptionLabel}">${credentialOptionText}</option>
+    </select></label>
+    <p>${dropdownCredentials.join(' ')}</p>`,
 };

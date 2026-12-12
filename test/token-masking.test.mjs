@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { pages, PAT, FEED, GITHUB, JWT, AWS, ENTROPY, HEX, LONG_WORD, URL as URL_PAGE } from './fixtures/secret-pages.mjs';
+import { pages, PAT, FEED, GITHUB, JWT, AWS, ENTROPY, HEX, LONG_WORD, DROPDOWN_SECRETS, URL as URL_PAGE } from './fixtures/secret-pages.mjs';
 import { maskedScreenshot, sensitiveValues } from '../src/redact.mjs';
 import { startBosun, connect } from './helpers.mjs';
 
@@ -68,6 +68,36 @@ test('ordinary long words, URLs and pinned/spinner/Tokenized fields remain reada
     assert.ok(!r.text.includes('[masked]'), r.text);
     if (mode === 'a11y') for (const v of ['keep-pinned', 'keep-spinner', 'keep-tokenized']) assert.ok(r.text.includes(v), r.text);
   }
+}));
+
+test('read preserves ordinary dropdown codes and masks credential fields and secret formats', () => onPage('/dropdown-codes', async (c, session) => {
+  for (const mode of ['a11y', 'text']) {
+    const r = await c.call('read', { session, mode });
+    assert.equal(r.isError, false, `${mode}: read failed`);
+    for (const code of ['HB-KFA', 'LSZB', 'D-EABC', 'PIN']) assert.ok(r.text.includes(code), `${mode}: missing ${code}`);
+    assert.ok(r.text.includes(ENTROPY), `${mode}: missing the reference value`);
+    for (const secret of DROPDOWN_SECRETS) {
+      assert.ok(!r.text.includes(secret), `${mode}: fixture credential was exposed`);
+    }
+    assert.ok(r.text.includes('glpat-…[masked]'), `${mode}: missing formatted mask`);
+  }
+}));
+
+test('read gives text and accessibility snapshots a 45-second browser timeout', (t) => onPage('/ordinary', async (c, session, page) => {
+  const locator = Object.getPrototypeOf(page.locator('body'));
+  const pageSnapshot = t.mock.method(page, 'ariaSnapshot');
+  const locatorSnapshot = t.mock.method(locator, 'ariaSnapshot');
+  const evaluate = t.mock.method(locator, 'evaluate');
+
+  for (const args of [{}, { selector: 'h1' }, { mode: 'text', selector: 'h1' }]) {
+    const r = await c.call('read', { session, ...args });
+    assert.equal(r.isError, false, 'read failed');
+  }
+  assert.deepEqual([
+    pageSnapshot.mock.calls[0].arguments[0].timeout,
+    locatorSnapshot.mock.calls.at(-1).arguments[0].timeout,
+    evaluate.mock.calls.find(({ arguments: args }) => args[1]?.op === 'text').arguments[2].timeout,
+  ], [45_000, 45_000, 45_000]);
 }));
 
 test('hidden reveal copies stay hidden even when selected as the read root', () => onPage('/gitlab', async (c, session) => {
