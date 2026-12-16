@@ -141,8 +141,12 @@ test('two real bwrap tenants isolate profiles, downloads, tmp, connection leases
   t.after(() => closeServer(origin));
   const exit = await fixture(t);
   const host = `127.0.0.1:${port}`, web = `http://${host}`;
+  const flagDir = tmpDir();
+  t.after(() => fs.rmSync(flagDir, { recursive: true, force: true }));
+  const drainFile = path.join(flagDir, 'drain');
   const svc = await startBosun({
     BOSUN_TENANT_SANDBOX: 'auto', BOSUN_ALLOW_UNSAFE_SHARED: '0', ENGINE: 'chromium', FEATURES_ENGINES: 'chromium',
+    BOSUN_DRAIN_FILE: drainFile,
     CHROMIUM_SANDBOX: '1', HEADLESS: '1', KEEPALIVE: '0', SECRETS_REVEAL: '1', BROWSER_TIMEZONE: 'UTC',
     BROWSER_TENANT_ALLOW: `alice=${host};bob=${host}`, BROWSER_TENANT_DOWNLOAD_ALLOW: `alice=${host};bob=${host}`,
     BROWSER_EGRESS_PROXIES: JSON.stringify({ alternate: exit.url }), BROWSER_TENANT_EGRESS: 'alice=default,alternate;bob=default',
@@ -170,6 +174,14 @@ test('two real bwrap tenants isolate profiles, downloads, tmp, connection leases
   assert.ok(!packets.includes('/exit-down'), 'an unavailable exit never dials the origin directly');
   await assertOk(a, 'session_close', { session: alternate });
   const [sa, sb] = await Promise.all([a.open({ profile: 'same' }), b.open({ profile: 'same' })]);
+  fs.writeFileSync(drainFile, '');
+  const drained = await (await fetch(`${health}/metrics`)).text();
+  assert.match(drained, /^bosun_draining 1$/m);
+  assert.match(drained, /^bosun_sessions_active\{kind="agent"\} 2$/m);
+  assert.doesNotMatch(drained, /alice|bob|same/);
+  assert.equal((await b.call('session_open')).text, 'Bosun is draining for an update; try again in a minute.');
+  fs.unlinkSync(drainFile);
+  await assertOk(b, 'session_close', { session: await b.open() });
   assert.equal((await b.call('read', { session: sa })).isError, true);
   const files = [];
   for (const [tenant, client, session] of [['alice', a, sa], ['bob', b, sb]]) {

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased / 0.29.1
+
+- Add a drain flag for rolling updates and aggregate activity gauges for agent sessions, meetings,
+  human handoffs and keepalive visits. Accepted work stays counted through cleanup, including recording
+  sealing. Removing the flag resumes admission and scheduled visits.
+
 ## 0.29.0 (2026-12-01)
 
 ### New (opt-in): secret stores

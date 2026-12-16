@@ -231,7 +231,7 @@ test('health reports optional exit failures without failing readiness, and expor
   assert.equal(metrics.status, 200);
   assert.match(metrics.headers.get('content-type'), /^text\/plain; version=0\.0\.4/);
   const exposition = await metrics.text();
-  assert.deepEqual(exposition.trim().split('\n').slice(1), [
+  assert.deepEqual(exposition.trim().split('\n').filter((line) => line.includes('bosun_exit_up')).slice(1), [
     '# TYPE bosun_exit_up gauge', 'bosun_exit_up{name="ua"} 0', 'bosun_exit_up{name="home"} 1', 'bosun_exit_up{name="office"} 0',
   ]);
   const open = await startBosun({ BROWSER_EGRESS_PROXIES: JSON.stringify({ office: { url: down, required: false } }) },

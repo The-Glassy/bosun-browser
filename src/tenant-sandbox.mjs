@@ -13,7 +13,7 @@ import { policyOf } from './auth.mjs';
 import { createExitHealth, exitsFor, selectEgress, serviceHealth } from './egress.mjs';
 import { startTenantProxy } from './proxy.mjs';
 import { forwardTcp } from './tenant-network.mjs';
-import { connectWorker, forwardHttp, forwardUpgrade, workerHasHandoff, workerHealth } from './tenant-http.mjs';
+import { connectWorker, forwardHttp, forwardUpgrade, workerHasHandoff, workerHealth, workerActivity } from './tenant-http.mjs';
 import { startWsServer } from './wsserver.mjs';
 import { driverLogsValues, nodeDebugOn } from './secrets.mjs';
 import { prepareSandboxData } from './migrate-data.mjs';
@@ -21,6 +21,7 @@ import { handoffDigest } from './liveview.mjs';
 import { elevenLabsAllowed } from './meetings/elevenlabs.mjs';
 import { SecretAudit, SecretStores } from './stores/index.mjs';
 import { startSecretBroker } from './stores/broker.mjs';
+import { ACTIVITY_KINDS, startDrainRelay } from './drain.mjs';
 
 const APP = fileURLToPath(new URL('../', import.meta.url));
 const RUN = '/run/bosun';
@@ -118,6 +119,7 @@ export function sandboxCommand({ state, ipc, relay, runtime, headless, tz, scrip
 }
 
 async function hostRelays(cfg, tenant, dir, cleanup, stores) {
+  cleanup.push(await startDrainRelay(cfg, path.join(dir, 'drain')));
   const routes = new Map();
   const providerSockets = {};
   for (const name of exitsFor(cfg, tenant)) {
@@ -155,6 +157,7 @@ const routePrefix = (tenant) => `/tenant/${tenant}`;
 export function workerConfig(cfg, tenant, state, token, live, routes, providerSockets, secretBroker = null) {
   return {
     ...cfg, dataDir: state, tenantSandbox: false, warnUnsafeShared: false, metricsToken: null,
+    drainFile: null, drainSocket: `${SOCKETS.relay}/drain`,
     elevenlabs: providerSockets.elevenlabs ? cfg.elevenlabs : null,
     tokens: [{ tenant, token }], policies: new Map([[tenant, policyOf(cfg, tenant)]]),
     ws: cfg.ws ? { maxConnections: cfg.ws.maxConnections, allowNoToken: false, allowedOrigins: [] } : null,
@@ -353,6 +356,15 @@ export async function startTenantService(cfg) {
     }));
   };
   const manager = { exitHealth, health: () => serviceHealth(cfg, exitHealth, engineHealth, () => closing) };
+  manager.activity = async () => {
+    // Take a fresh snapshot in each worker. A failed worker read fails the scrape
+    // so the updater can act only on a complete report.
+    const reports = await Promise.all([...generations.values()].map(async ({ start }) => {
+      const { mcp } = await start;
+      return workerActivity(mcp);
+    }));
+    return Object.fromEntries(ACTIVITY_KINDS.map((kind) => [kind, reports.reduce((sum, report) => sum + report[kind], 0)]));
+  };
 
   const routeHttp = (req, res, authenticated) => {
     const route = /^(?:\/tenant\/([a-z0-9_-]{1,40}))?(\/(?:upload|download|recording|secret)\/[^?]+(?:\?.*)?)$/.exec(req.url);
