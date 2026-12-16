@@ -648,8 +648,10 @@ test('leaving while the meeting is still setting up releases its audio server an
     await until(() => svc.meetings.active.size === 1);
     const [m] = svc.meetings.active.values();
     await svc.meetings.leave('alice', m.id); // the audio server is still starting
+    assert.equal(svc.manager.activity().meeting, 1, 'drain still counts startup cleanup after leave returns');
     await p.catch(() => {});
     await until(() => audio.stats.closed === audio.stats.opened && svc.manager.used === 0, 10_000);
+    assert.equal(svc.manager.activity().meeting, 0);
     assert.equal(audio.stats.opened, 1);
     // MAX_SESSIONS is 4 here: four meetings setting up hold the four slots; a fifth starts nothing.
     const joins = Array.from({ length: 4 }, () => svc.meetings.join('alice', { url: fake.newRoom().url }).catch((e) => e));

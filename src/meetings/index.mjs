@@ -212,6 +212,7 @@ export class Meetings {
     this.dir = path.join(cfg.dataDir, 'recordings');
     this.active = new Map(); // id -> meeting
     this.admissions = new Set(); // join requests that passed admission and are running preflight
+    this.starting = new Set(); // meetings still acquiring or releasing startup resources
     this.dryRuns = new Set(); // dry runs in progress: {tenant, session} (capacity)
     this.ended = new Map(); // id -> meeting (bounded), for status and chat after the end
     this.stopped = false;
@@ -316,7 +317,11 @@ export class Meetings {
     if (tUse >= this.cfg.maxSessionsPerTenant) throw new Error(`session limit ${this.cfg.maxSessionsPerTenant} for this tenant reached; close one`);
   }
 
-  activeCount() { return this.admissions.size + this.active.size + this.dryRuns.size; }
+  activeCount() {
+    let count = this.admissions.size + this.active.size + this.dryRuns.size;
+    for (const m of this.starting) if (!this.active.has(m.id)) count++;
+    return count;
+  }
 
   async admit(start) {
     const request = {};
@@ -478,16 +483,18 @@ export class Meetings {
   async run(m) {
     const { platform } = m;
     const signal = m.ac.signal;
-    // finish() waits for these resources before closing them and removing the active meeting.
-    await (m.starting = (async () => {
+    // Leave can complete while these resources are still being acquired. Count
+    // the late cleanup until the startup task has released them.
+    this.starting.add(m);
+    try {
       const rig = m.rig = await this.audio.open();
-      if (m.finishing) return;
+      if (m.finishing) { await rig.close().catch(() => {}); return; }
       m.session = await this.manager.open({
         owner: m.owner, tenant: m.tenant, profile: m.profile || undefined, engine: m.engine, locale: platform.locale, kind: 'meeting',
         media: { args: [...MEDIA_ARGS, ...(rig.args || [])], env: rig.browserEnv },
-      });
-    })());
-    if (m.finishing) return;
+      }).catch(async (e) => { await rig.close().catch(() => {}); throw e; });
+      if (m.finishing) { await this.manager.dispose(m.session, 'meeting-ended').catch(() => {}); await rig.close().catch(() => {}); return; }
+    } finally { this.starting.delete(m); }
     const target = platform.joinUrl ? platform.joinUrl(m.url) : m.url;
     for (const origin of new Set([new URL(m.url).origin, new URL(target).origin, ...(platform.origins ? platform.origins(m.url) : [])])) {
       await m.session.ctx.grantPermissions(['microphone', 'camera'], { origin }).catch(() => {});
@@ -1686,10 +1693,9 @@ export class Meetings {
         this.stopRecording(m, { del: false }).catch(() => {}),
         stoppingTranscript,
         this.endSpeech(m).catch(() => {}),
-        m.starting?.catch(() => {}),
       ]);
-      if (m.session) {
-        if (!m.session.disposed && wasIn && reason !== 'meeting-ended' && reason !== 'removed') {
+      if (m.session && !m.session.disposed) {
+        if (wasIn && reason !== 'meeting-ended' && reason !== 'removed') {
           await Promise.race([this.page(m, (p) => m.platform.leave(p)).catch(() => {}), sleep(5000)]);
         }
         await this.manager.dispose(m.session, 'meeting-ended').catch(() => {});
