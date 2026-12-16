@@ -14,6 +14,7 @@ import { startTenantProxy } from './proxy.mjs';
 import { checkSessionCookieLogs, deleteSessionCookies, restoreSessionCookies, saveSessionCookies } from './session-cookies.mjs';
 import { currentCall, timeoutMessage } from './deadline.mjs';
 import { Tabs, dialogOpenError } from './tabs.mjs';
+import { assertAdmission } from './drain.mjs';
 
 export const HANDOFF_ACTIVE = 'a human is working in this tab (handoff active) — call handoff_wait first';
 const CLOSE_DEADLINE_MS = 10_000; // default; manager.closeDeadlineMs
@@ -98,7 +99,9 @@ export class SessionManager {
     this.tabOpens = new Map(); // primary tabs reserved while an agent context is starting
     this.profilesInUse = new Set();
     this.pendingOpens = new Set();
-    this.disposals = new Set(); // disposals still closing their context
+    this.disposals = new Map(); // disposal promise -> session still closing
+    this.startingHandoffs = new Set(); // accepted handoffs still preparing the tab
+    this.openingAgents = new Set(); // agent opens from admission until the session enters the registry
     this.ownerOpens = new Map(); // owner -> number of opens in progress
     this.goneOwners = new Set(); // disconnected owners that still have opens in progress
     this.closingProfiles = new Map(); // tenant/profile -> disposal still closing it (an open waits for it)
@@ -144,38 +147,40 @@ export class SessionManager {
   // meetings never download).
   // tabs: the session follows the tabs its pages open and holds the dialogs they show for the agent (tabs.mjs;
   // sessions the agent opens). Without it, popups over the cap are closed and dialogs are dismissed at once.
-  async open({ owner, tenant, profile, locale, timezone, engine, egress, keep_session_cookies, preempt = true, media = null, downloads = false, tabs = false }) {
+  async open({ owner, tenant, profile, locale, timezone, engine, egress, keep_session_cookies, preempt = true, media = null, downloads = false, tabs = false, kind = 'agent' }) {
     if (this.closing) throw new Error('service is shutting down');
-    if (keep_session_cookies !== undefined && typeof keep_session_cookies !== 'boolean') throw new Error('keep_session_cookies must be a boolean');
-    if (keep_session_cookies !== undefined && !profile) throw new Error('keep_session_cookies requires a persistent profile');
-    const def = this.engines.get(engine || this.cfg.engine);
-    // Only engines this deployment enabled (FEATURES_ENGINES, plus the default ENGINE).
-    if (!this.cfg.engines.includes(def.name)) throw new Error(`engine ${def.name} is not enabled on this service (FEATURES_ENGINES)`);
-    if (this.goneOwners.has(owner)) throw new Error('connection closed');
-    const ephemeral = policyOf(this.cfg, tenant) === 'ephemeral';
-    if (ephemeral && (profile || media)) throw new Error(profile ? PROFILES_REFUSED : NOT_ALLOWED);
-    // Only the default engine, which startup checked: another one may fetch its browser into a shared cache.
-    if (ephemeral && def.name !== this.cfg.engine) throw new Error(`engine ${def.name} is ${NOT_ALLOWED}; use the default (${this.cfg.engine})`);
-    const profileKey = profile ? `${tenant}/${profile}` : null;
     // Counted as this owner's open from here, so a disconnect while it waits below still makes it close itself.
     this.ownerOpens.set(owner, (this.ownerOpens.get(owner) || 0) + 1);
-    let tracked = true;
-    const untrack = () => {
-      if (!tracked) return;
-      tracked = false;
+    const opening = kind === 'agent' ? {} : null;
+    try {
+      // Meetings and keepalive already passed admission and track their own work.
+      if (opening) {
+        await assertAdmission(this.cfg, () => this.openingAgents.add(opening));
+        if (this.closing) throw new Error('service is shutting down');
+      }
+      if (this.goneOwners.has(owner)) throw new Error('connection closed');
+      if (keep_session_cookies !== undefined && typeof keep_session_cookies !== 'boolean') throw new Error('keep_session_cookies must be a boolean');
+      if (keep_session_cookies !== undefined && !profile) throw new Error('keep_session_cookies requires a persistent profile');
+      const def = this.engines.get(engine || this.cfg.engine);
+      // Only engines this deployment enabled (FEATURES_ENGINES, plus the default ENGINE).
+      if (!this.cfg.engines.includes(def.name)) throw new Error(`engine ${def.name} is not enabled on this service (FEATURES_ENGINES)`);
+      const ephemeral = policyOf(this.cfg, tenant) === 'ephemeral';
+      if (ephemeral && (profile || media)) throw new Error(profile ? PROFILES_REFUSED : NOT_ALLOWED);
+      // Only the default engine, which startup checked: another one may fetch its browser into a shared cache.
+      if (ephemeral && def.name !== this.cfg.engine) throw new Error(`engine ${def.name} is ${NOT_ALLOWED}; use the default (${this.cfg.engine})`);
+      const profileKey = profile ? `${tenant}/${profile}` : null;
+      // agent: a session the agent opened (it hears why a download was refused even when its tenant may not download).
+      return await this.openTracked({ owner, tenant, profile, profileKey, locale, timezone, def, egress, keep_session_cookies, preempt, media, ephemeral,
+        kind, opening, downloads: downloads && !media && !!this.downloads?.allowFor(tenant), agent: downloads && !media && !ephemeral, tabs: tabs && !media });
+    } finally {
+      if (opening) this.openingAgents.delete(opening);
       const n = this.ownerOpens.get(owner) - 1;
       if (n) this.ownerOpens.set(owner, n);
       else { this.ownerOpens.delete(owner); this.goneOwners.delete(owner); }
-    };
-    try {
-      // agent: a session the agent opened (it hears why a download was refused even when its tenant may not download).
-      return await this.openTracked({ owner, tenant, profile, profileKey, locale, timezone, def, egress, keep_session_cookies, preempt, media, ephemeral, downloads: downloads && !media && !!this.downloads?.allowFor(tenant), agent: downloads && !media && !ephemeral, tabs: tabs && !media });
-    } finally {
-      untrack();
     }
   }
 
-  async openTracked({ owner, tenant, profile, profileKey, locale, timezone, def, egress, keep_session_cookies, preempt, media, ephemeral, downloads, agent = false, tabs = false }) {
+  async openTracked({ owner, tenant, profile, profileKey, locale, timezone, def, egress, keep_session_cookies, preempt, media, ephemeral, kind, opening, downloads, agent = false, tabs = false }) {
     // The profile was just closed (by session_close, a dropped connection, idle or crash) and its browser is still
     // shutting down; or a background keepalive holds it. Wait for it rather than refusing.
     if (profileKey && this.profilesInUse.has(profileKey)) {
@@ -259,7 +264,7 @@ export class SessionManager {
           if (!keepSessionCookies) deleteSessionCookies(profileDir);
         }
         const s = {
-          id: `s${crypto.randomBytes(6).toString('hex')}`, owner, tenant, profile: profile || null, engine: def.name, cdp: def.cdp, tracker: def.tracker, ctx, page, browser, dir, tmpDir,
+          id: `s${crypto.randomBytes(6).toString('hex')}`, owner, tenant, kind, profile: profile || null, engine: def.name, cdp: def.cdp, tracker: def.tracker, ctx, page, browser, dir, tmpDir,
           queue: new SerialQueue(8), handoff: null, gen: 0, busy: 0, lastUsed: Date.now(), shots: [], writes: new Set(), disposed: false, release,
           navs: [], ctxErrors: [], wallSeen: null, // recent main-frame navigations {t, at: origin+path}, "context destroyed" failures, last bot check seen (bot-check loops)
           profileDir, keep_session_cookies: keepSessionCookies,
@@ -272,6 +277,7 @@ export class SessionManager {
         }
         releaseTab();
         this.sessions.set(s.id, s);
+        if (opening) this.openingAgents.delete(opening);
         this.watchPage(s, page);
         if (dlDir || (agent && this.downloads)) this.downloads.watch(s);
         ctx.on('close', () => this.dispose(s, 'context-closed'));
@@ -309,6 +315,20 @@ export class SessionManager {
   }
 
   list(owner) { return [...this.sessions.values()].filter((s) => s.owner === owner); }
+
+  activity() {
+    const counts = {
+      agent: this.openingAgents.size,
+      meeting: this.meetings?.activeCount() ?? 0,
+      handoff: this.startingHandoffs.size,
+      keepalive: Number(!!this.keepalive?.current),
+    };
+    for (const s of [...this.sessions.values(), ...this.disposals.values()]) {
+      if (s.kind === 'agent') counts.agent++;
+      if (s.handoff) counts.handoff++;
+    }
+    return counts;
+  }
 
   // The session's page: its main-frame navigations (bot-check loops), and its close or crash ending the session.
   // Only while it is the session's page: one being replaced after a timeout (s.retiring) closes without closing the
@@ -642,9 +662,12 @@ export class SessionManager {
     if (!this.live) throw new Error('live view not configured (LIVE_PORT/LIVE_BASE_URL)');
     const s = this.get(owner, id);
     if (s.handoff) return s.handoff;
+    const starting = {};
     return s.queue.run(async () => {
       if (s.disposed) throw new Error(`session ${id} was closed (${s.closeReason})`);
       if (s.handoff) return s.handoff;
+      await assertAdmission(this.cfg, () => this.startingHandoffs.add(starting));
+      if (s.disposed) throw new Error(`session ${id} was closed (${s.closeReason})`);
       // Nothing the agent started may still act on the page, and no tab may wait on a dialog (the live view does not
       // show dialogs, and a tab with one open cannot be scrubbed).
       await this.settleStale(s);
@@ -668,6 +691,7 @@ export class SessionManager {
       }
       const h = this.live.start(s.page, reason, { ttlMs: this.cfg.handoffTtlMs, driver: s.cdp ? 'cdp' : 'playwright' });
       s.handoff = h;
+      this.startingHandoffs.delete(starting);
       // settled: resolves with the status once the session is usable by the agent again.
       s.lastHandoff = null;
       // While the human works, keep noting password inputs (new pages, new fields) before they can be revealed.
@@ -703,7 +727,7 @@ export class SessionManager {
         return status;
       }));
       return h;
-    });
+    }).finally(() => this.startingHandoffs.delete(starting));
   }
 
   // Resolves with the handoff status, 'still_waiting' after timeoutMs, or null if no handoff is active. A handoff
@@ -791,7 +815,7 @@ export class SessionManager {
       // Its download directory (finished downloads were moved out of it and stay).
       await this.downloads?.sessionClosed(s).catch(() => {});
     })();
-    this.disposals.add(s.disposing);
+    this.disposals.set(s.disposing, s);
     if (profileKey) this.closingProfiles.set(profileKey, s.disposing);
     s.disposing.finally(() => {
       this.disposals.delete(s.disposing);
@@ -835,7 +859,7 @@ export class SessionManager {
     await Promise.race([Promise.allSettled([...this.pendingOpens]), sleep(CLOSE_DEADLINE_MS)]);
     for (const s of [...this.sessions.values()]) this.dispose(s, 'shutdown');
     // Includes disposals that started earlier (explicit close, disconnect) and are still closing.
-    await Promise.race([Promise.allSettled([...this.disposals]), sleep(CLOSE_DEADLINE_MS + 1000)]);
+    await Promise.race([Promise.allSettled(this.disposals.keys()), sleep(CLOSE_DEADLINE_MS + 1000)]);
     for (const x of [...this.stuck]) { this.stuck.delete(x); await this.reclaim(x); }
     const bp = this.browserP;
     this.browserP = null;

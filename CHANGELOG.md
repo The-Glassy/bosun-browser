@@ -1,10 +1,20 @@
 # Changelog
 
-## 0.30.0 (unreleased)
+## 0.30.1 (unreleased)
+
+This version includes the changes previously listed under the unreleased 0.30.0.
+
+### Drain mode for rolling updates
+
+- The `/run/bosun-drain` flag (`BOSUN_DRAIN_FILE`) pauses new agent sessions, meetings and dry runs, handoffs,
+  and scheduled keepalive visits. Existing sessions can continue, including opening tabs within the tenant cap.
+- `/metrics` reports `bosun_draining` and aggregate activity for agent sessions, meetings, handoffs, and keepalive
+  visits. Work accepted before drain stays counted through cleanup, including recording sealing. A sandbox worker
+  that cannot report activity causes the scrape to return HTTP 503. Removing the flag resumes admission.
 
 ### New: dialogs, tabs, several fields at once, PDF, read-only page logs
 
-For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive visits, meetings) are unchanged.
+These browser tools apply to sessions opened with `session_open`.
 
 - **`handle_dialog { session, accept, dialog_id?, prompt_text? }`.** A JavaScript dialog (alert, confirm, prompt,
   beforeunload) waits for an answer instead of being answered at once by the driver. The call during which it
@@ -38,7 +48,8 @@ For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive 
   masked URL. On patchright only the browser's own console messages exist (it keeps the console API off).
 - **Read-only tokens** (policy `ephemeral`) get `handle_dialog`, `tabs`, `fill_form` (without `secret_id`) and
   `pdf_save` (inline): 22 tools. Not the console and network logs.
-- Tool counts: a full-policy token has 54 tools (56 with secret recipes); an ephemeral one 22.
+- With meetings and uploads enabled over WebSocket, a full-policy token lists 52 tools, plus two when the tenant
+  has download hosts configured and two when it has secret recipes. An ephemeral token lists 22 tools.
 
 ### Secrets: the field must be visible first
 

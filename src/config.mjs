@@ -160,6 +160,7 @@ export function loadConfig(env = process.env) {
   cfg.autoMigrate = flag(env, 'BOSUN_AUTO_MIGRATE', false);
   cfg.healthCheckEngines = flag(env, 'BOSUN_HEALTH_CHECK_ENGINES', false);
   cfg.tenantExits = parseTenantExits(env, tenants, cfg.egressProxies);
+  cfg.drainFile = env.BOSUN_DRAIN_FILE || '/run/bosun-drain';
   cfg.metricsToken = env.BOSUN_METRICS_TOKEN || null;
   if (cfg.metricsToken && (!/^\S+$/.test(cfg.metricsToken) || cfg.metricsToken.length < MIN_TOKEN_LENGTH)) {
     throw new Error(`BOSUN_METRICS_TOKEN must be a bearer token of at least ${MIN_TOKEN_LENGTH} characters`);

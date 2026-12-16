@@ -13,11 +13,12 @@ import { readProfileMeta } from './engines.mjs';
 import { egressError } from './egress.mjs';
 import { httpUrl } from './sessions.mjs';
 import { policyOf } from './auth.mjs';
+import { checkAdmission } from './drain.mjs';
 
 export const HISTORY = 10; // results kept per profile
 const MIN_GAP_MS = 15 * 60_000; // a visit is never scheduled closer than this to the previous one
 const BUSY_RETRY_MIN = [10, 20]; // service at capacity: try again in 10–20 min
-const TICK_MS = 30_000;
+const TICK_MS = 2000;
 const GAP_MS = [60_000, 300_000]; // between two visits of different profiles
 const ACTIVITY_MS = [20_000, 60_000];
 const CHECK_TIMEOUT_MS = 5000;
@@ -339,13 +340,25 @@ export class Keepalive {
   // Runs at most one due visit. Visits are spread: one at a time, gapMs apart, the most overdue first.
   async tick() {
     if (this.store.dirty) this.persist();
-    if (this.current || this.stopped || this.manager.closing) return null;
+    if (this.current || this.checking || this.stopped || this.manager.closing) return null;
     const now = this.now();
     if (now < this.notBefore) return null;
     const due = [...this.store.entries.values()].filter((e) => e.enabled && e.nextAt && e.nextAt <= now && this.served(e)).sort((a, b) => a.nextAt - b.nextAt)[0];
     if (!due) return null;
+    let result = null;
+    const admission = checkAdmission(this.cfg, () => { result = this.visitDue(due, now); });
+    if (typeof admission !== 'boolean') {
+      this.checking = true;
+      try { await admission; }
+      finally { this.checking = false; }
+    }
+    return result;
+  }
+
+  visitDue(due, now) {
     const key = `${due.tenant}/${due.profile}`;
     const m = this.manager;
+    if (this.stopped || m.closing || this.store.entries.get(key) !== due || !due.enabled || !due.nextAt || due.nextAt > now) return null;
     // An agent has the profile open (or it is still closing): the profile is in use anyway; the next visit comes a
     // full period later.
     if (m.profilesInUse.has(key)) return this.skip(due, 'profile in use', this.nextRun(now, due));
@@ -428,7 +441,7 @@ export class Keepalive {
       // Same mode as normal use, so the fingerprint stays consistent: never open a headful profile headless.
       if (this.cfg.headless && meta?.headless !== true) { reason = 'profile is used headful; keepalive will not open it headless (run the service headful)'; throw new Error(reason); }
       try {
-        s = run.session = await m.open({ owner, tenant: e.tenant, profile: e.profile, engine: this.engineFor(meta), preempt: false });
+        s = run.session = await m.open({ owner, tenant: e.tenant, profile: e.profile, engine: this.engineFor(meta), preempt: false, kind: 'keepalive' });
       } catch (err) {
         reason = /^(engine \S+ (is not installed|: browser binary missing)|session limit|profile \S+ is already open|profile was created with|service is shutting down|unknown egress proxy name)/.test(err?.message || '')
           ? String(err.message).split('\n')[0].slice(0, 200) : 'could not open the profile';

@@ -8,6 +8,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { createAuthenticator, policyOf, tokenFromRequest } from './auth.mjs';
 import { buildServer } from './tools.mjs';
 import { Secrets } from './secrets.mjs';
+import { ACTIVITY_KINDS, drainRequested, settleAdmissionChecks } from './drain.mjs';
 
 const MAX_PAYLOAD = 2 * 1024 * 1024; // a 1 MiB file as base64 (upload_create content_base64) fits
 const HEARTBEAT_MS = 30_000;
@@ -72,6 +73,10 @@ export async function startWsServer({ cfg, manager, socketPath, connect, routeHt
   const srv = http.createServer(async (req, res) => {
     try {
       const [pathname] = req.url.split('?');
+      if (socketPath && req.method === 'GET' && pathname === '/internal/activity') {
+        await settleAdmissionChecks(cfg);
+        return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(manager.activity()));
+      }
       if (req.method === 'GET' && (pathname === '/health' || pathname === '/health/exits')) {
         const report = pathname === '/health' ? await manager.health() : { exits: await manager.exitHealth() };
         res.writeHead(report.ok === false ? 503 : 200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -84,11 +89,21 @@ export async function startWsServer({ cfg, manager, socketPath, connect, routeHt
           return res.end();
         }
         const exits = await manager.exitHealth();
+        const draining = await drainRequested(cfg);
+        let activity;
+        try { activity = await manager.activity(); }
+        catch { return res.writeHead(503, { 'cache-control': 'no-store' }).end(); }
         res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' });
         return res.end([
           '# HELP bosun_exit_up Whether the named egress exit passed its last probe.',
           '# TYPE bosun_exit_up gauge',
           ...exits.map(({ name, ok }) => `bosun_exit_up{name="${name}"} ${Number(ok)}`),
+          '# HELP bosun_draining Whether Bosun is draining for an update.',
+          '# TYPE bosun_draining gauge',
+          `bosun_draining ${Number(draining)}`,
+          '# HELP bosun_sessions_active Active Bosun work by kind.',
+          '# TYPE bosun_sessions_active gauge',
+          ...ACTIVITY_KINDS.map((kind) => `bosun_sessions_active{kind="${kind}"} ${activity[kind]}`),
           '',
         ].join('\n'));
       }
