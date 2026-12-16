@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { loadConfig } from '../src/config.mjs';
 import { startService } from '../src/bosun.mjs';
@@ -87,6 +88,86 @@ test('drain refuses new sessions and handoffs, keeps existing work usable and ex
   const resumed = await helper.open();
   assertActivity(await metrics(svc), { agent: 3 });
   await helper.call('session_close', { session: resumed });
+});
+
+test('a session can open and use a popup tab and answer dialogs while draining', async (t) => {
+  const flag = drainFlag(t);
+  const site = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(req.url === '/popup' ? '<h1>Popup content</h1>' : `
+      <a id="open" href="/popup" target="_blank">Open tab</a>
+      <button id="dialog" onclick="alert('Still working')">Show dialog</button>`);
+  });
+  await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { site.close(resolve); site.closeAllConnections(); }));
+  const svc = await startBosun({ BOSUN_DRAIN_FILE: flag, MAX_SESSIONS_PER_TENANT: '3', MAX_TABS_PER_TENANT: '3' });
+  t.after(() => svc.stop());
+  const client = await connect(svc);
+  const session = await client.open();
+  const url = `http://127.0.0.1:${site.address().port}`;
+  assert.equal((await client.call('navigate', { session, url })).isError, false);
+
+  fs.writeFileSync(flag, '');
+  const click = await client.call('click', { session, selector: '#open' });
+  assert.equal(click.isError, false, click.text);
+  const s = svc.manager.sessions.get(session);
+  await until(() => s.tabs.count === 2);
+  assertActivity(await metrics(svc), { draining: 1, agent: 1 });
+  assert.equal((await client.call('tabs', { session, action: 'select', index: 1 })).isError, false);
+  assert.equal((await client.call('wait_for', { session, text: 'Popup content' })).isError, false);
+  assert.match((await client.call('read', { session, mode: 'text' })).text, /Popup content/);
+  assert.equal((await client.call('tabs', { session, action: 'select', index: 0 })).isError, false);
+
+  // The tenant's last tab slot is still reserved for a future session.
+  const [overflow] = await Promise.all([
+    s.ctx.waitForEvent('page', { timeout: 5000 }),
+    client.call('click', { session, selector: '#open' }),
+  ]);
+  await until(() => overflow.isClosed());
+  assert.equal(s.tabs.count, 2);
+  await refused(client, 'session_open');
+  const dialog = (await client.call('click', { session, selector: '#dialog' })).json().dialog;
+  assert.equal(dialog.message, 'Still working');
+  const answered = await client.call('handle_dialog', { session, accept: true, dialog_id: dialog.dialog_id });
+  assert.equal(answered.isError, false, answered.text);
+  assertActivity(await metrics(svc), { draining: 1, agent: 1 });
+  assert.equal((await client.call('session_close', { session })).isError, false);
+  assertActivity(await metrics(svc), { draining: 1 });
+});
+
+test('fill_form and pdf_save require an existing owned session while draining', async (t) => {
+  const flag = drainFlag(t);
+  const pages = await startPageServer();
+  t.after(() => pages.close());
+  const svc = await startBosun({ BOSUN_DRAIN_FILE: flag, BROWSER_TOKEN_POLICIES: 'bob=ephemeral' });
+  t.after(() => svc.stop());
+  const [full, ephemeral] = await Promise.all([connect(svc), connect(svc, TOKEN_B)]);
+  const session = await full.open();
+  assert.equal((await full.call('navigate', { session, url: `${pages.base}/login` })).isError, false);
+  const fields = [{ selector: '#email', value: 'drain@example.org' }];
+
+  fs.writeFileSync(flag, '');
+  await refused(ephemeral, 'session_open');
+  for (const [tool, args] of [['fill_form', { fields }], ['pdf_save', {}]]) {
+    for (const id of [session, 's000000000000']) {
+      const result = await ephemeral.call(tool, { ...args, session: id });
+      assert.equal(result.isError, true);
+      assert.match(result.text, /no session/);
+    }
+  }
+  const filled = await full.call('fill_form', { session, fields });
+  assert.equal(filled.isError, false, filled.text);
+  assert.equal(await svc.manager.sessions.get(session).page.locator('#email').inputValue(), 'drain@example.org');
+  const pdf = await full.call('pdf_save', { session, filename: 'draining.pdf' });
+  if (svc.cfg.engine === 'camoufox') {
+    assert.equal(pdf.isError, true);
+    assert.match(pdf.text, /needs a Chromium engine/);
+  } else {
+    assert.equal(pdf.isError, false, pdf.text);
+    assert.equal(pdf.json().filename, 'draining.pdf');
+    assert.ok(pdf.json().bytes > 0);
+  }
+  assertActivity(await metrics(svc), { draining: 1, agent: 1 });
 });
 
 test('a meeting accepted before drain can finish joining and remains counted while the recording seals', async (t) => {

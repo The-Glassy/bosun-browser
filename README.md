@@ -268,14 +268,18 @@ Browser launch results are shared for up to a minute. Embedders can call `manage
 Touch `/run/bosun-drain` in the running deployment to drain it. Set `BOSUN_DRAIN_FILE` to use a different
 path. Bosun refuses new browser sessions, meeting joins (including dry runs) and human handoffs.
 The keepalive scheduler checks for the flag about every two seconds when a visit is due and pauses
-while it is present. Existing sessions, meetings, handoffs and running visits continue. Removing the
-file resumes admission and keepalive without a restart.
+while it is present. Existing sessions, meetings, handoffs and running visits continue. In an existing
+agent session, tabs can still open within the tenant's tab cap, dialogs can be answered, and page
+tools such as `fill_form` and `pdf_save` still use the selected tab under their usual guards.
+Removing the file resumes admission and keepalive without a restart.
 
 `GET /metrics` exposes the gauges below and uses the optional `BOSUN_METRICS_TOKEN` bearer.
+Admission fails closed if Bosun cannot check the flag. In tenant-sandbox mode, the gateway returns
+HTTP 503 if any current worker cannot report activity.
 
 - `bosun_draining` is 1 while the flag is present and 0 otherwise.
 - `bosun_sessions_active{kind="agent"}` includes full and ephemeral tenants' sessions through startup
-  and cleanup. Macros run in an existing agent session, so they are included in its count.
+  and cleanup. A session counts once regardless of how many tabs it has or which page tools it runs.
 - `bosun_sessions_active{kind="meeting"}` includes joining, waiting, admitted, recording and finishing
   meetings, including recording sealing and meeting dry runs.
 - `bosun_sessions_active{kind="handoff"}` counts handoffs through cleanup. Their browser sessions

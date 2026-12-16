@@ -14,7 +14,7 @@ This version includes the changes previously listed under the unreleased 0.30.0.
 
 ### New: dialogs, tabs, several fields at once, PDF, read-only page logs
 
-For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive visits, meetings) are unchanged.
+These browser tools apply to sessions opened with `session_open`.
 
 - **`handle_dialog { session, accept, dialog_id?, prompt_text? }`.** A JavaScript dialog (alert, confirm, prompt,
   beforeunload) waits for an answer instead of being answered at once by the driver. The call during which it
@@ -48,7 +48,8 @@ For sessions opened with `session_open`. Sessions Bosun opens itself (keepalive 
   masked URL. On patchright only the browser's own console messages exist (it keeps the console API off).
 - **Read-only tokens** (policy `ephemeral`) get `handle_dialog`, `tabs`, `fill_form` (without `secret_id`) and
   `pdf_save` (inline): 22 tools. Not the console and network logs.
-- Tool counts: a full-policy token has 54 tools (56 with secret recipes); an ephemeral one 22.
+- With meetings and uploads enabled over WebSocket, a full-policy token lists 52 tools, plus two when the tenant
+  has download hosts configured and two when it has secret recipes. An ephemeral token lists 22 tools.
 
 ### Secrets: the field must be visible first
 
