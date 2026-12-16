@@ -1716,10 +1716,11 @@ export class Meetings {
         stoppingTranscript,
         this.endSpeech(m).catch(() => {}),
       ]);
-      if (m.session && !m.session.disposed) {
-        if (wasIn && reason !== 'meeting-ended' && reason !== 'removed') {
+      if (m.session) {
+        if (!m.session.disposed && wasIn && reason !== 'meeting-ended' && reason !== 'removed') {
           await Promise.race([this.page(m, (p) => m.platform.leave(p)).catch(() => {}), sleep(5000)]);
         }
+        // A crash or context close can have started disposal before the meeting ended.
         await this.manager.dispose(m.session, 'meeting-ended').catch(() => {});
       }
       await m.rig?.close().catch(() => {});

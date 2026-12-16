@@ -170,13 +170,14 @@ test('fill_form and pdf_save require an existing owned session while draining', 
   assertActivity(await metrics(svc), { draining: 1, agent: 1 });
 });
 
-test('a meeting accepted before drain can finish joining and remains counted while the recording seals', async (t) => {
+test('a meeting accepted before drain stays counted through recording and browser cleanup', async (t) => {
   const flag = drainFlag(t);
   const fake = await startFakeMeet();
   t.after(() => fake.close());
   const audio = fakeAudio();
   const opening = deferred();
   const sealing = deferred();
+  const closing = deferred();
   const open = audio.open;
   audio.open = async () => { await opening.promise; return open(); };
   const svc = await startBosun({ BOSUN_DRAIN_FILE: flag }, { meetings: {
@@ -202,13 +203,32 @@ test('a meeting accepted before drain can finish joining and remains counted whi
     const stop = rec.stop;
     rec.stop = async () => { await sealing.promise; return stop(); };
     const leaving = client.call('meeting_leave', { meeting_id: joined.meeting_id });
-    await until(() => !!svc.meetings.active.get(joined.meeting_id)?.finishing);
+    const m = svc.meetings.active.get(joined.meeting_id);
+    await until(() => !!m.finishing);
     assert.equal(rec.ended, undefined);
     assertActivity(await metrics(svc), { draining: 1, meeting: 1 });
+
+    // The browser can start closing independently of leave, for example after a page crash.
+    const close = m.session.ctx.close.bind(m.session.ctx);
+    m.session.ctx.close = async () => { await closing.promise; return close(); };
+    const disposed = svc.manager.dispose(m.session, 'page-crashed');
+    const finishingDisposal = deferred();
+    const dispose = svc.manager.dispose.bind(svc.manager);
+    svc.manager.dispose = (session, reason) => {
+      if (session === m.session && reason === 'meeting-ended') finishingDisposal.resolve();
+      return dispose(session, reason);
+    };
     sealing.resolve();
+    await Promise.race([
+      finishingDisposal.promise,
+      leaving.then(() => assert.fail('leave finished before waiting for the browser to close')),
+    ]);
+    assertActivity(await metrics(svc), { draining: 1, meeting: 1 });
+    closing.resolve();
+    await disposed;
     assert.equal((await leaving).json().state, 'ended');
     assertActivity(await metrics(svc), { draining: 1 });
-  } finally { opening.resolve(); sealing.resolve(); }
+  } finally { opening.resolve(); sealing.resolve(); closing.resolve(); }
 });
 
 test('the keepalive scheduler pauses due visits, lets the running visit finish and resumes after removal', async (t) => {
