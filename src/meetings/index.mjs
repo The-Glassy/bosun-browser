@@ -14,6 +14,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { httpUrl } from '../sessions.mjs';
+import { assertAdmission } from '../drain.mjs';
 import { readProfileMeta } from '../engines.mjs';
 import { TENANT_RE } from '../auth.mjs';
 import { matchOptOut, normalize } from './optout.mjs';
@@ -211,6 +212,7 @@ export class Meetings {
     Object.assign(this, { cfg, manager, bus, audio, platformFor, now, pollMs, speechGraceMs, speakerDrainMs, diskStat });
     this.dir = path.join(cfg.dataDir, 'recordings');
     this.active = new Map(); // id -> meeting
+    this.admissions = new Set(); // join requests that passed admission and are running preflight
     this.dryRuns = new Set(); // dry runs in progress: {tenant, session} (capacity)
     this.ended = new Map(); // id -> meeting (bounded), for status and chat after the end
     this.stopped = false;
@@ -324,10 +326,23 @@ export class Meetings {
     if (tUse >= this.cfg.maxSessionsPerTenant) throw new Error(`session limit ${this.cfg.maxSessionsPerTenant} for this tenant reached; close one`);
   }
 
+  activeCount() { return this.admissions.size + this.active.size + this.dryRuns.size; }
+
+  async admit(start) {
+    const request = {};
+    const registered = () => this.admissions.delete(request);
+    try {
+      await assertAdmission(this.cfg, () => this.admissions.add(request));
+      return await start(registered);
+    } finally { registered(); }
+  }
+
   // dry_run: loads the meeting page exactly as a join would (same profile, engine, devices and language) and reports
   // what Bosun sees there (platform.inspect): the lobby kind, the button it would click, microphone and camera,
   // and whether a challenge is shown. Meet can admit the profile on load. The session is closed right after.
-  async inspect(tenant, { url, profile, engine, liveTranscript }) {
+  inspect(tenant, options) { return this.admit((registered) => this.inspectAccepted(tenant, options, registered)); }
+
+  async inspectAccepted(tenant, { url, profile, engine, liveTranscript }, registered) {
     if (liveTranscript && !elevenLabsAllowed(this.cfg, tenant) && !this.liveBackend(tenant)) throw new Error(LIVE_TRANSCRIPT_DENIED);
     const checked = await this.check(tenant, { url, profile, engine });
     const { platform, eng } = checked;
@@ -336,6 +351,7 @@ export class Meetings {
     // Reserved before anything is awaited, so concurrent dry runs can't overshoot the caps; released below.
     const slot = { tenant, session: null, finishing: false, handedOver: false, task: null, rig: null };
     this.dryRuns.add(slot);
+    registered();
     const owner = `meeting-dry-run:${crypto.randomBytes(4).toString('hex')}`;
     let rig = null, session = null;
     const task = (async () => {
@@ -344,7 +360,8 @@ export class Meetings {
       // The session manager reserves its own slot synchronously in open(), unless the profile is still busy (a
       // keepalive visit, a closing session): then this slot keeps counting until the session is there.
       const busy = profile && this.manager.profilesInUse.has(`${tenant}/${profile}`);
-      const opening = this.manager.open({ owner, tenant, profile: profile || undefined, engine: eng, locale: platform.locale, media: { args: [...MEDIA_ARGS, ...(rig.args || [])], env: rig.browserEnv } });
+      const opening = this.manager.open({ owner, tenant, profile: profile || undefined, engine: eng, locale: platform.locale, kind: 'meeting',
+        media: { args: [...MEDIA_ARGS, ...(rig.args || [])], env: rig.browserEnv } });
       slot.handedOver = !busy;
       session = slot.session = await opening;
       const target = platform.joinUrl ? platform.joinUrl(url) : url;
@@ -375,8 +392,10 @@ export class Meetings {
 
   // Starts joining; resolves once the join request is out (state waiting or admitted), or rejects with the reason the
   // meeting could not be joined (denied, not a meeting page, no audio, ...).
-  async join(tenant, { url, name, announceText, announce, ownerName, maxWaitAdmitMin = 10, profile, engine, optOutDetection, leaveOnOptOut = true, aloneLeaveSec, firstJoinerWaitSec,
-    liveTranscript = false, transcriptPartials = true, vadSilenceS, recordVideo = false, videoFps = 2, settings: perCall = {} }) {
+  join(tenant, options) { return this.admit((registered) => this.joinAccepted(tenant, options, registered)); }
+
+  async joinAccepted(tenant, { url, name, announceText, announce, ownerName, maxWaitAdmitMin = 10, profile, engine, optOutDetection, leaveOnOptOut = true, aloneLeaveSec, firstJoinerWaitSec,
+    liveTranscript = false, transcriptPartials = true, vadSilenceS, recordVideo = false, videoFps = 2, settings: perCall = {} }, registered) {
     validateVideo(recordVideo, videoFps);
     // Speech settings for this meeting only (PER_CALL), over the tenant's.
     const overrides = {};
@@ -456,6 +475,7 @@ export class Meetings {
       overrides, specStreams: new Map(), specSpoken: 0, specCancelled: 0,
     };
     this.active.set(id, m);
+    registered();
     m.task = this.run(m).catch((e) => this.finish(m, 'error', e));
     const ac = new AbortController();
     await Promise.race([m.joined.p, sleep(JOIN_REPLY_MS, ac.signal)]);
@@ -470,16 +490,16 @@ export class Meetings {
   async run(m) {
     const { platform } = m;
     const signal = m.ac.signal;
-    // finish() may run while these are being acquired and miss them: whatever arrives after it is released here.
-    const rig = await this.audio.open();
-    m.rig = rig;
-    if (m.finishing) { await rig.close().catch(() => {}); return; }
-    const session = await this.manager.open({
-      owner: m.owner, tenant: m.tenant, profile: m.profile || undefined, engine: m.engine, locale: platform.locale,
-      media: { args: [...MEDIA_ARGS, ...(rig.args || [])], env: rig.browserEnv },
-    }).catch(async (e) => { await rig.close().catch(() => {}); throw e; });
-    m.session = session;
-    if (m.finishing) { await this.manager.dispose(session, 'meeting-ended').catch(() => {}); await rig.close().catch(() => {}); return; }
+    // finish() waits for these resources before closing them and removing the active meeting.
+    await (m.starting = (async () => {
+      const rig = m.rig = await this.audio.open();
+      if (m.finishing) return;
+      m.session = await this.manager.open({
+        owner: m.owner, tenant: m.tenant, profile: m.profile || undefined, engine: m.engine, locale: platform.locale, kind: 'meeting',
+        media: { args: [...MEDIA_ARGS, ...(rig.args || [])], env: rig.browserEnv },
+      });
+    })());
+    if (m.finishing) return;
     const target = platform.joinUrl ? platform.joinUrl(m.url) : m.url;
     for (const origin of new Set([new URL(m.url).origin, new URL(target).origin, ...(platform.origins ? platform.origins(m.url) : [])])) {
       await m.session.ctx.grantPermissions(['microphone', 'camera'], { origin }).catch(() => {});
@@ -1688,9 +1708,10 @@ export class Meetings {
         this.stopRecording(m, { del: false }).catch(() => {}),
         stoppingTranscript,
         this.endSpeech(m).catch(() => {}),
+        m.starting?.catch(() => {}),
       ]);
-      if (m.session && !m.session.disposed) {
-        if (wasIn && reason !== 'meeting-ended' && reason !== 'removed') {
+      if (m.session) {
+        if (!m.session.disposed && wasIn && reason !== 'meeting-ended' && reason !== 'removed') {
           await Promise.race([this.page(m, (p) => m.platform.leave(p)).catch(() => {}), sleep(5000)]);
         }
         await this.manager.dispose(m.session, 'meeting-ended').catch(() => {});

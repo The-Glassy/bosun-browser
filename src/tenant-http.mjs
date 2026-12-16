@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { WebSocket } from 'ws';
+import { ACTIVITY_KINDS } from './drain.mjs';
 
 // O_PATH pins the socket inode before connect. With O_NOFOLLOW a worker cannot point a
 // gateway request at a different Unix socket by swapping its listening path for a link.
@@ -104,6 +105,27 @@ export function workerHealth(path) {
           if (body.length > 8192) throw new Error('invalid worker health report');
         }
         resolve(JSON.parse(body).engines);
+      } catch (error) { reject(error); }
+    });
+    out.on('error', reject);
+  });
+}
+
+export function workerActivity(path) {
+  return new Promise((resolve, reject) => {
+    const out = http.get({ path: '/internal/activity', createConnection: () => connectSocket(path),
+      signal: AbortSignal.timeout(2000) }, async (res) => {
+      try {
+        let body = '';
+        for await (const chunk of res) {
+          body += chunk;
+          if (body.length > 1024) throw new Error('invalid worker activity report');
+        }
+        const counts = JSON.parse(body);
+        if (res.statusCode !== 200 || !ACTIVITY_KINDS.every((kind) => Number.isSafeInteger(counts?.[kind]) && counts[kind] >= 0)) {
+          throw new Error('invalid worker activity report');
+        }
+        resolve(counts);
       } catch (error) { reject(error); }
     });
     out.on('error', reject);

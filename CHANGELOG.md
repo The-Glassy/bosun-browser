@@ -1,6 +1,16 @@
 # Changelog
 
-## 0.30.0 (unreleased)
+## 0.30.1 (unreleased)
+
+This version includes the changes previously listed under the unreleased 0.30.0.
+
+### Drain mode for rolling updates
+
+- The `/run/bosun-drain` flag (`BOSUN_DRAIN_FILE`) pauses new agent sessions, meetings and dry runs, handoffs,
+  and scheduled keepalive visits. Existing sessions can continue, including opening tabs within the tenant cap.
+- `/metrics` reports `bosun_draining` and aggregate activity for agent sessions, meetings, handoffs, and keepalive
+  visits. Work accepted before drain stays counted through cleanup, including recording sealing. A sandbox worker
+  that cannot report activity causes the scrape to return HTTP 503. Removing the flag resumes admission.
 
 ### New: dialogs, tabs, several fields at once, PDF, read-only page logs
 

@@ -110,6 +110,7 @@ for host requirements, egress, and the `bosun migrate-data` command.
 | `BOSUN_ALLOW_UNSAFE_SHARED` | `0` | `1` acknowledges shared mode and silences the startup warning for multiple distinct tenants |
 | `BOSUN_AUTO_MIGRATE` | `0` | `1` runs the backup-first data migration at startup if sandboxing is enabled and legacy data is found |
 | `BOSUN_METRICS_TOKEN` | – | optional dedicated bearer for `/metrics` (16+ characters). Unset makes metrics public |
+| `BOSUN_DRAIN_FILE` | `/run/bosun-drain` | presence pauses admission of new sessions, meetings, handoffs and keepalive visits |
 | `BOSUN_HEALTH_CHECK_ENGINES` | `0` | `1` adds browser launch checks to shared-mode readiness. Sandboxed readiness always checks enabled engines |
 | `BROWSER_TOKEN_POLICIES` | – (all `full`) | per-tenant policy: `swarm=ephemeral` (see [Read-only tokens for subagents](#read-only-tokens-for-subagents)) |
 | `BROWSER_MACRO_SOURCE` | – | `swarm=me`: the read-only tenant `swarm` lists, gets and runs the macros of tenant `me` in shared mode (see [Macros](#macros)) |
@@ -261,6 +262,30 @@ Exit probes use bounded HTTP OPTIONS or SOCKS5 negotiation. Exit health and metr
 sample for up to 10 seconds. Readiness takes a fresh sample or joins a probe already in progress.
 Browser launch results are shared for up to a minute. Embedders can call `manager.health()` and
 `manager.exitHealth()`. Stdio has no HTTP listener.
+
+### Draining for an update
+
+Touch `/run/bosun-drain` in the running deployment to drain it. Set `BOSUN_DRAIN_FILE` to use a different
+path. Bosun refuses new browser sessions, meeting joins (including dry runs) and human handoffs.
+The keepalive scheduler checks for the flag about every two seconds when a visit is due and pauses
+while it is present. Existing sessions, meetings, handoffs and running visits continue. Removing the
+file resumes admission and keepalive without a restart.
+
+`GET /metrics` exposes the gauges below and uses the optional `BOSUN_METRICS_TOKEN` bearer.
+
+- `bosun_draining` is 1 while the flag is present and 0 otherwise.
+- `bosun_sessions_active{kind="agent"}` includes full and ephemeral tenants' sessions through startup
+  and cleanup. Macros run in an existing agent session, so they are included in its count.
+- `bosun_sessions_active{kind="meeting"}` includes joining, waiting, admitted, recording and finishing
+  meetings, including recording sealing and meeting dry runs.
+- `bosun_sessions_active{kind="handoff"}` counts handoffs through cleanup. Their browser sessions
+  also count under `agent`.
+- `bosun_sessions_active{kind="keepalive"}` counts running visits through cleanup.
+
+For continuous deployment, touch the flag and poll `/metrics` until `bosun_draining` is 1 and the sum of
+the four active gauges is zero. Then replace the image. With `/run` mounted as per-container tmpfs, the
+replacement process starts without the flag. If you configure a persistent flag path, clear it for
+the replacement. If the wait times out, remove the flag and skip the update.
 
 ### Session cookies in persistent profiles
 
