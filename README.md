@@ -1772,7 +1772,8 @@ Scribe itself. In the Zoom call of 2026-11-02 a final reached Bosun 0.64 to 1.54
 **Clarifications go to the chat.** A short factual note ("The deadline in the doc is 14 Nov.", a link, a number)
 goes to `meeting_chat_send`, not to the voice. It doesn't interrupt anyone, and people read it when they want to.
 Keep it to one or two lines. The chat works on Meet and Zoom with a signed-in profile (0.20.0 checks that each
-message shows up in the chat; see `meeting_status.announce` and `chat_error` when it doesn't).
+message shows up in the chat; see `meeting_status.announce` and `chat_error`, the last failure with what the page
+showed, when it doesn't).
 
 **Speak only when addressed.** Every final carries `metadata.addressed: true | false` (also in
 `bosun:meeting-transcript` events). It is true when the text names the agent: the join `name` (a bracketed note such
