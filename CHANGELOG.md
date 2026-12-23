@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Zoom chat: posting where only reading worked
+
+Users on 0.29/0.30 got meeting chat messages, but the announcement and `meeting_chat_send` failed with "no chat button in
+the Zoom toolbar" or "the Zoom chat panel did not open". Tested against the local stand-in only, not yet against live Zoom.
+
+- **Opening.** A chat panel already open is used as it is; its toolbar button is a toggle, and clicking it closed the
+  panel. The toolbar is brought back before it is looked at (it fades out), and "Chat" is also found under "More".
+  More labels of the chat button are known (a shortcut or a count after it, "close the chat panel").
+- **Message box.** One that none of the known markers match is found as the field to write in inside the chat panel.
+- **Errors say what the page showed.** The chat panel, its fields by kind, and the toolbar's buttons, without names or
+  message text. `meeting_status.chat_error` now also holds the last failed post (`chat-unavailable`, `not-sent`,
+  `not-confirmed`; on Meet too) and goes away with the next one that works.
+- With the chat turned off by the host, the recording starts up to about 9 s later: each try waits 3 s for the button.
+
 ## 0.30.1 (unreleased)
 
 This version includes the changes previously listed under the unreleased 0.30.0.

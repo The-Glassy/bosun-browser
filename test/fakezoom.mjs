@@ -57,6 +57,10 @@ function launch(id, search) {
 // panel has a close button of its own (clicks logged as media {clicked: 'captions close'}). autoHideMs: the toolbar fades
 // out after this long without the mouse moving (opacity 0, clicks go through to what is behind it) and comes back on
 // the next mouse move, as Zoom's web client does: its buttons still count as visible.
+// chatUi: what the call's chat does otherwise (it opens on its button, "open the chat panel" / "close the chat panel"):
+// 'more' (the button is hidden; "Chat" is in the menu of "More"), 'openBare' (open from the start, its message box a bare
+// contenteditable without label or class), 'noBox' (the panel has no message box), 'missing' (no chat button at all).
+// Its toggles are logged in the room's chatToggles (whether it is open then).
 function webClient(id, r) {
   if (r.expired) {
     return `<!doctype html><meta charset="utf-8"><title>Error - Zoom</title><nav><a href="/join">Join</a> <a href="/signin">Sign In</a></nav>
@@ -95,7 +99,7 @@ function webClient(id, r) {
   const hy = r.hearYou ? (r.hearYou === 'mic' ? ['Use microphone', 'Continue without microphone'] : [null, 'Continue without microphone and camera']) : null;
   const crossed = '<svg class="zm-icon zm-icon-mic-disabled" aria-hidden="true" width="16" height="16"><path d="M2 2l12 12" stroke="red"/></svg>';
   return `<!doctype html><meta charset="utf-8"><title>Zoom Meeting</title>
-<style>[hidden]{display:none!important} .tile{display:inline-block;width:80px;height:60px;background:#333;margin:4px}</style>
+<style>[hidden]{display:none!important} #panel{width:320px;min-height:200px} .tile{display:inline-block;width:80px;height:60px;background:#333;margin:4px}</style>
 <div id="preview">
   <h1>Enter Meeting Info</h1>
   <input id="input-for-name" type="text" aria-label="Your Name" placeholder="Your Name" value="${esc(r.remembered ?? (r.signedIn && !r.web2026 ? 'Glassy Smartie' : ''))}">
@@ -226,11 +230,21 @@ let hand = false;
 $('react').addEventListener('click', () => { $('reactPop').hidden = !$('reactPop').hidden; });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('reactPop').hidden = true; });
 $('hand').onclick = () => { hand = !hand; const l = hand ? 'Lower Hand' : 'Raise Hand'; $('hand').textContent = l; $('hand').setAttribute('aria-label', l); $('reactPop').hidden = true; post('media', { hand }); };
-$('chatBtn').onclick = () => { $('panel').hidden = !$('panel').hidden; $('chatBtn').setAttribute('aria-label', $('panel').hidden ? 'open the chat panel' : 'close the chat panel'); };
+const chatUi = ${JSON.stringify(r.chatUi || null)};
+if (chatUi === 'openBare') { $('panel').hidden = false; for (const a of ['class', 'aria-label']) $('box').removeAttribute(a); $('chatBtn').setAttribute('aria-label', 'close the chat panel'); }
+if (chatUi === 'noBox') $('box').remove();
+if (chatUi === 'missing') $('chatBtn').remove();
+if (chatUi === 'more') {
+  $('chatBtn').hidden = true;
+  $('leave').insertAdjacentHTML('beforebegin', '<button id="moreBtn" aria-label="More meeting control">More</button><div id="morePop" role="menu" hidden><div role="menuitem" tabindex="0">Apps</div><div role="menuitem" tabindex="0" id="moreChat">Chat</div></div>');
+  $('moreBtn').onclick = () => { $('morePop').hidden = !$('morePop').hidden; };
+  $('moreChat').onclick = () => { $('morePop').hidden = true; $('chatBtn').onclick(); };
+}
+if ($('chatBtn')) $('chatBtn').onclick = () => { $('panel').hidden = !$('panel').hidden; $('chatBtn').setAttribute('aria-label', $('panel').hidden ? 'open the chat panel' : 'close the chat panel'); post('chat-toggle', { open: !$('panel').hidden }); };
 $('leave').onclick = () => { $('leaveMenu').hidden = false; };
 $('leaveConfirm').onclick = () => post('leave', {});
 const sendBox = () => { const t = $('box').innerText.trim(); $('box').textContent = ''; if (t && R.dropSends !== true && R.dropSends !== $('to').textContent) post('chat', { text: t, to: $('to').textContent }); };
-$('box').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !R.enterNewline) { e.preventDefault(); sendBox(); } });
+$('box')?.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !R.enterNewline) { e.preventDefault(); sendBox(); } });
 $('send').onclick = sendBox;
 $('to').onclick = () => { $('toMenu').hidden = !$('toMenu').hidden; };
 for (const it of document.querySelectorAll('#toMenu [role=menuitem]')) it.onclick = () => { $('to').textContent = it.textContent; $('toMenu').hidden = true; };
@@ -341,6 +355,7 @@ export async function startFakeZoom({ tone = false } = {}) {
         if (r.passcode && b.pwd !== r.passcode) { r.phase = 'rejected'; r.rejected = 'invalid'; } else if (r.requireSignIn && !r.signedIn) { r.phase = 'rejected'; r.rejected = 'signIn'; } else r.phase = r.open ? 'admitted' : 'waiting';
       }
       if (u.pathname === '/api/media') { r.media.push({ ...b, at: Date.now() }); delete r.media.at(-1).id; }
+      if (u.pathname === '/api/chat-toggle') (r.chatToggles ||= []).push(b.open);
       if (u.pathname === '/api/chat') { r.chat.push({ id: `${++r.seq}`, sender: r.guest?.name, self: true, text: b.text, to: b.to }); r.log.push(['chat', Date.now(), b.text]); }
       if (u.pathname === '/api/leave') { r.left = true; r.over = 'ended'; r.log.push(['leave', Date.now()]); }
       return json({ ok: true });

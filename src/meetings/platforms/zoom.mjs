@@ -11,6 +11,9 @@
 import { norm, any, pageText as textOutside, visible, button, disabled, firstVisible, dismissOverlays, clickThrough, challengeShown, chatError, setControl, revealToolbar, watchSpeakers, drainSpeakers, DIALOGS, HEADINGS } from './common.mjs';
 
 const SHORTCUT = '(?:[\\s,]*\\(?(?:alt|option|⌥)\\s*\\+\\s*a\\)?)?';
+// What may follow the chat button's label: its shortcut ("Chat (Alt+H)") and a count, as the participants button has one
+// ("…,[3] participants"): "open the chat panel, 2 unread messages".
+const CHAT_TAIL = '(?:[\\s,]*\\(?(?:alt|option|⌥)\\s*\\+\\s*h\\)?)?(?:[\\s,]*[\\[(]?\\d+\\+?[\\])]?(?:\\s+(?:unread|new)(?:\\s+(?:chat\\s+)?messages?)?)?)?$';
 const TEXT = {
   // The waiting room, or a meeting the host has not started yet (Zoom lets you in when it starts).
   waiting: any('please wait,? the meeting host will let you in soon', "we've let them know you're here", 'host has joined', 'wait(?:ing)? for the host to start',
@@ -54,8 +57,14 @@ const LABEL = {
   audioMore: any('^more audio controls$', '^weitere audio-?steuerelemente$', '^weitere audiooptionen$', '^більше (?:елементів керування|параметрів) аудіо$', '^другие (?:элементы управления|параметры) звук(?:ом|а)$'),
   audioConnected: any('^leave computer audio\\b', '^switch to phone audio\\b', '^computer-?audio verlassen\\b', '^zu telefon-?audio wechseln\\b',
     "^вийти з аудіо комп'ютера", '^перейти на (?:аудіо|звук) телефону', '^выйти из звука компьютера', '^переключиться на звук телефона'),
-  chat: any('^open the chat pane(?:l)?$', '^chat$', '^open chat$', '^chat öffnen$', '^chatbereich öffnen$', '^відкрити (?:панель )?чат(?:у)?$', '^чат$', '^открыть (?:панель )?чат(?:а)?$'),
-  chatInput: any('type message', 'chat message', 'message to', 'nachricht', 'повідомлення', 'сообщение'),
+  // The toolbar's chat button is a toggle: chatOpen while the panel is closed, chatClose while it is open; a plain "Chat"
+  // doesn't say.
+  chatOpen: any(...['open (?:the )?(?:meeting )?chat(?: pane(?:l)?)?', 'show (?:the )?chat(?: pane(?:l)?)?', 'chat öffnen', 'chatbereich öffnen', 'відкрити (?:панель )?чат(?:у)?', 'открыть (?:панель )?чат(?:а)?'].map((l) => `^${l}${CHAT_TAIL}`)),
+  chatClose: any(...['(?:close|hide) (?:the )?(?:meeting )?chat(?: pane(?:l)?)?', 'chat(?:bereich)? (?:schließen|ausblenden)', '(?:закрити|сховати) (?:панель )?чат(?:у)?', '(?:закрыть|скрыть) (?:панель )?чат(?:а)?'].map((l) => `^${l}${CHAT_TAIL}`)),
+  chatPlain: any(...['chat', 'чат'].map((l) => `^${l}${CHAT_TAIL}`)),
+  // Where the toolbar puts what a narrow window has no room for ("More meeting control": live Zoom, 2026-10-23).
+  more: any('^more$', '^more meeting controls?$', '^mehr$', '^weitere meeting-?steuerelemente$', '^більше$', '^ещё$', '^еще$'),
+  chatInput: any('type (?:a |your )?message', 'chat message', 'message to', 'nachricht', 'повідомлення', 'сообщение'),
   participants: any('participants?\\b', 'particpants', 'teilnehmer', 'учасник', 'участник'),
   leave: any('^leave$', '^leave meeting$', '^verlassen$', '^meeting verlassen$', '^вийти$', '^вийти з конференції$', '^покинути конференцію$', '^выйти$', '^выйти из конференции$'),
   leaveConfirm: any('^leave meeting$', '^meeting verlassen$', '^вийти з конференції$', '^покинути конференцію$', '^выйти из конференции$'),
@@ -77,6 +86,7 @@ const LABEL = {
     '^verstanden$', '^schließen$', '^nicht jetzt$', '^nein danke$', '^später$', '^fortfahren$', '^weiter$', '^(?:alle )?cookies akzeptieren$', '^ich stimme zu$', '^zustimmen$',
     '^зрозуміло$', '^закрити$', '^не зараз$', '^ні, дякую$', '^продовжити$', '^прийняти (?:усі )?файли cookie$', '^погоджуюся$', '^понятно$', '^закрыть$', '^не сейчас$', '^продолжить$'),
 };
+LABEL.chat = any(LABEL.chatOpen.source, LABEL.chatPlain.source);
 // #inputname: Zoom's classic web client (/wc/join/<id>), which some guests are still sent to.
 const NAME_FIELD = 'input#input-for-name, input#inputname, input[aria-label="Your Name" i], input[placeholder="Your Name" i], input[aria-label="Ihr Name" i], input[placeholder="Ihr Name" i], input[aria-label^="Ваше ім" i], input[placeholder^="Ваше ім" i]';
 const PASSCODE_FIELD = 'input#input-for-pwd, input[aria-label*="passcode" i], input[placeholder*="passcode" i], input[aria-label*="kenncode" i], input[placeholder*="kenncode" i]';
@@ -93,6 +103,13 @@ const TO_GROUP = '\\s+(?:to|an|для)\\s+(?:everyone|meeting group chat|alle|me
 const PRIVATELY = any('\\(privately\\)', 'direct message', '\\(privat\\)', 'direktnachricht', 'приватно', 'особисто', 'лично');
 const SEND = any('^send$', '^send message$', '^senden$', '^nachricht senden$', '^надіслати$', '^отправить$');
 const CHAT_INPUT = '.chat-box__chat-textarea, textarea[class*="chat"], [contenteditable="true"][class*="chat"], .tiptap[contenteditable="true"], [contenteditable="true"][data-placeholder*="message" i], textarea[placeholder*="message" i]';
+// The chat's side panel, and what may be its message box when CHAT_INPUT no longer matches: any field to write in inside
+// the panel, but not a search field or a message being shown.
+const CHAT_PANEL = '[class*="chat-container"], [id*="chat-container"], [class*="chat-panel"], [class*="chat-box"], [role="dialog"][aria-label*="chat" i], [role="region"][aria-label*="chat" i], [role="complementary"][aria-label*="chat" i]';
+const CHAT_FIELD = 'textarea, [role="textbox"], [contenteditable]';
+const NOT_COMPOSER = any('search', 'such', 'пошук', 'поиск');
+// The call's toolbar (not the name footer on a video tile).
+const TOOLBAR = 'footer, #foot-bar, [id*="footer"], [class*="footer"]:not([class*="avatar"]), [role="toolbar"], [class*="toolbar"]';
 // One chat message's text (innermost match wins), and the item it belongs to with the sender's name.
 const CHAT_MESSAGE = '[id^="chat-message-content"], .new-chat-message__container, .chat-message__container, [class*="chat-message__text"]';
 const CHAT_SENDER = '.chat-item__sender, [class*="chat-item__sender"], [class*="chat-message__sender"]';
@@ -396,9 +413,85 @@ async function followLaunch(page) {
   if (l) await l.click({ timeout: 3000 }).catch(() => {});
 }
 
-async function chatBox(page) {
-  return await firstVisible(page.getByRole('textbox', { name: LABEL.chatInput })) || firstVisible(page.locator(CHAT_INPUT));
+// The chat panel as the page shows it (on screen, not hidden or transparent): shown (a panel larger than a chat button or
+// a message's preview, and not the whole page), filled (with a message, a field or the recipient in it), messages (how
+// many are shown, in a panel or not), fields (what one could write in, by kind; never their labels or content, which can
+// name people). want 'box': the panel's editable message box, or null.
+function readChatPanel({ PANEL, FIELD, MSG, TO, not, want }) {
+  const NOT = new RegExp(not, 'i');
+  const shown = (e, min = 1) => {
+    const r = e.getBoundingClientRect();
+    return r.width >= min && r.height >= min && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight
+      && (!e.checkVisibility || e.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
+  };
+  const panels = [...document.querySelectorAll(PANEL)].filter((e) => shown(e));
+  const fields = [...new Set(panels.flatMap((p) => [...p.querySelectorAll(FIELD)]))]
+    .filter((e) => !e.closest(MSG) && !e.parentElement.closest('[contenteditable="true"]')
+      && !NOT.test(`${e.getAttribute('aria-label') || ''} ${e.getAttribute('placeholder') || ''}`));
+  const writable = (e) => (e.isContentEditable || (/^(?:TEXTAREA|INPUT)$/.test(e.tagName) && !e.disabled && !e.readOnly)) && e.getAttribute('aria-disabled') !== 'true';
+  if (want === 'box') return fields.find((e) => shown(e) && writable(e)) || null;
+  const big = panels.filter((e) => shown(e, 150) && e.getBoundingClientRect().width < innerWidth * 0.8);
+  return {
+    shown: big.length > 0, filled: big.some((p) => [...p.querySelectorAll(`${MSG}, ${FIELD}, ${TO}`)].some((e) => shown(e))), messages: [...document.querySelectorAll(MSG)].filter((e) => shown(e)).length,
+    fields: fields.slice(0, 3).map((e) => `${e.tagName.toLowerCase()}${writable(e) ? '' : ' read-only'}${shown(e) ? '' : ' hidden'}`),
+  };
 }
+const PANEL_ARGS = { PANEL: CHAT_PANEL, FIELD: CHAT_FIELD, MSG: CHAT_MESSAGE, TO: CHAT_RECIPIENT, not: NOT_COMPOSER.source };
+const chatPanel = (page) => page.evaluate(readChatPanel, PANEL_ARGS).catch(() => ({ shown: false, filled: false, messages: 0, fields: [] }));
+
+async function chatBox(page) {
+  return await firstVisible(page.getByRole('textbox', { name: LABEL.chatInput })) || await firstVisible(page.locator(CHAT_INPUT))
+    || (await page.evaluateHandle(readChatPanel, { ...PANEL_ARGS, want: 'box' }).catch(() => null))?.asElement() || null;
+}
+
+// Whether the chat panel is open already, so that its toggle would close it: the toggle says "close", or the panel is shown
+// (where the toggle says "open", only with something in it: not an empty frame Zoom keeps in the page). With the toolbar
+// in view (revealed) also: messages are shown and no toggle says "open" (with one, they are a preview over the call).
+async function chatIsOpen(page, { revealed = false } = {}) {
+  if (await firstVisible(button(page, LABEL.chatClose))) return true;
+  const p = await chatPanel(page);
+  return await firstVisible(button(page, LABEL.chatOpen)) ? p.filled : p.shown || (revealed && p.messages > 0);
+}
+
+// Chat in the toolbar's "More" menu: opened, and its chat entry clicked (true); closed again when it has none.
+async function chatFromMore(page) {
+  const more = await firstVisible(page.locator(TOOLBAR).getByRole('button', { name: LABEL.more }));
+  if (!more || !(await more.click({ timeout: 2000 }).then(() => true, () => false))) return false;
+  for (let i = 0; i < 6; i++) {
+    const item = await firstVisible(page.getByRole('menuitem', { name: LABEL.chat })) || await firstVisible(button(page, LABEL.chat));
+    if (item) return item.click({ timeout: 2000 }).then(() => true, () => false);
+    await page.waitForTimeout(150);
+  }
+  await page.keyboard.press('Escape').catch(() => {});
+  return false;
+}
+
+// What the page showed when a chat message could not be posted, for the error (and meeting_status.chat_error, cut at 500
+// characters: the chat first, then the toolbar's buttons, chat and "More" ahead). No message text and no names: fields
+// are given by kind, and of a button's label only the words of UI_WORDS are kept, any other word is "…".
+const UI_WORDS = new RegExp(`^(?:${['a', 'an', 'the', 'my', 'of', 'to', 'with', 'by', 'in', 'and', 'for', 'open', 'close', 'show', 'hide', 'start', 'stop', 'join', 'leave', 'end', 'mute', 'unmute', 'raise', 'lower', 'hand', 'more', 'chats?', 'messages?',
+  'messaging', 'conversations?', 'unread', 'new', 'panel?', 'pane', 'list', 'manage', 'partici?pants?', 'people', 'audio', 'video', 'camera', 'microphone', 'computer', 'phone', 'meeting', 'controls?', 'options?', 'settings?', 'menu', 'react(?:ions?)?', 'share', 'screen',
+  'record(?:ing)?', 'captions?', 'apps?', 'notes?', 'whiteboards?', 'view', 'security', 'info(?:rmation)?', 'companion', 'ai', 'send', 'alt', 'ctrl', 'shift',
+  'mehr', 'weitere', 'öffnen', 'schließen', 'ausblenden', 'einblenden', 'chatbereich', 'nachricht(?:en)?', 'teilnehmer', 'verlassen', 'beenden', 'starten', 'stummschalten', 'stummschaltung', 'aufheben', 'mikrofon', 'reaktionen', 'freigeben', 'teilen',
+  'чату?а?', 'панель', 'відкрити', 'закрити', 'сховати', 'більше', 'учасники', 'вийти', 'реакції', 'аудіо', 'відео', 'открыть', 'закрыть', 'скрыть', 'ещё', 'еще', 'участники', 'выйти', 'реакции', 'видео', 'звук'].join('|')})$`, 'iu');
+const uiLabel = (l) => norm(l).trim().replace(/\p{L}[\p{L}\p{M}\p{N}'’.@_-]*/gu, (w, at, all) => (UI_WORDS.test(w) || (w.length === 1 && /(?:alt|option|ctrl)\s*\+\s*$/i.test(all.slice(0, at))) ? w : '…')).replace(/\d{4,}/g, '…').replace(/…(?:[\s,.-]*…)+/g, '…').slice(0, 60);
+async function chatDiag(page) {
+  await revealToolbar(page); // buttons still hidden after this are not just faded out
+  const p = await chatPanel(page);
+  const bar = await page.evaluate(({ TOOLBAR, skip }) => {
+    const all = [...new Set([...document.querySelectorAll(TOOLBAR)].flatMap((f) => [...f.querySelectorAll('button, [role="button"]')]))].filter((b) => !b.closest(skip));
+    const seen = all.filter((b) => b.getClientRects().length && (!b.checkVisibility || b.checkVisibility({ visibilityProperty: true, opacityProperty: true })));
+    const label = (b) => b.getAttribute('aria-label') || b.innerText || b.textContent || b.title || '';
+    return { labels: seen.map(label).slice(0, 30), gone: all.filter((b) => !seen.includes(b)).map(label).slice(0, 30), hidden: all.length - seen.length };
+  }, { TOOLBAR, skip: `${CHAT_PANEL}, [class*="avatar"], [class*="participants-"], [role="list"], [role="listitem"]` }).catch(() => ({ labels: [], gone: [], hidden: 0 }));
+  const first = (l) => (/chat|чат|messag|convers/i.test(l) ? 0 : /^(?:more|mehr|weitere|більше|ещё|еще)(?:\s|$)/i.test(l) ? 1 : 2);
+  const labels = [...new Set([...bar.labels.map(uiLabel), ...bar.gone.map(uiLabel).filter((l) => first(l) === 0).map((l) => `${l} (hidden)`)].filter(Boolean))].sort((a, b) => first(a) - first(b));
+  let out = `chat panel ${p.shown ? 'shown' : 'not shown'}, ${p.messages} messages, fields: ${p.fields.join(', ') || 'none'}; toolbar${bar.hidden ? ` (${bar.hidden} hidden)` : ''}: `;
+  let n = 0;
+  for (; n < labels.length && out.length + labels[n].length < 380; n++) out += `${n ? ', ' : ''}"${labels[n]}"`;
+  return out + (labels.length ? (n < labels.length ? ` +${labels.length - n}` : '') : 'no buttons');
+}
+const chatFailed = async (page, code, message) => chatError(code, `${message} [${await chatDiag(page)}]`);
 
 export const zoom = {
   name: 'zoom',
@@ -584,14 +677,34 @@ export const zoom = {
     return 'unknown';
   },
 
-  async openChat(page) {
-    if (await chatBox(page)) return;
-    await overlays(page);
-    const b = await firstVisible(button(page, LABEL.chat));
-    if (!b) throw chatError('chat-unavailable', 'no chat button in the Zoom toolbar (chat disabled by the host, or Zoom changed)');
-    await b.click({ timeout: 10_000 });
-    for (let i = 0; i < 40 && !(await chatBox(page)); i++) await page.waitForTimeout(250);
-    if (!(await chatBox(page))) throw chatError('chat-unavailable', 'the Zoom chat panel did not open');
+  // The chat panel open and its message box found. A panel already open is left alone (its button is a toggle): then only
+  // the box is waited for. Else the toolbar is brought back (it fades out) and its chat button clicked, or the chat entry
+  // under "More" (a narrow window); once, as a second click would close a panel this doesn't recognize. It gives up after
+  // timeoutMs, or after 3 s without any chat button or with a panel that was open before and has no box (the host turned
+  // the chat off: the recording waits for this).
+  async openChat(page, { timeoutMs = 10_000 } = {}) {
+    const start = Date.now();
+    for (let clicked = false, found = false, moreAt = 0; ; await page.waitForTimeout(250)) {
+      if (await chatBox(page)) return;
+      let open = await chatIsOpen(page);
+      if (!open && !clicked) {
+        await overlays(page);
+        await revealToolbar(page);
+        open = await chatIsOpen(page, { revealed: true });
+        const b = open ? null : await firstVisible(button(page, LABEL.chat));
+        if (b) {
+          found = true;
+          clicked = await b.click({ timeout: 3000 }).then(() => true, () => false);
+        } else if (!open && Date.now() - moreAt > 2000) {
+          clicked = await chatFromMore(page);
+          found ||= clicked;
+          moreAt = Date.now();
+        }
+      }
+      if (Date.now() - start < (found ? timeoutMs : Math.min(timeoutMs, 3000))) continue;
+      throw await chatFailed(page, 'chat-unavailable', open ? 'the Zoom chat panel is open but has no message box (chat disabled by the host, or Zoom changed)'
+        : found ? 'the Zoom chat panel did not open' : 'no chat button in the Zoom toolbar or under "More" (chat disabled by the host, or Zoom changed)');
+    }
   },
 
   // The chat goes to `to`: 'everyone', or 'host' (Zoom's "Host and co-hosts"). A recipient control showing someone
@@ -626,12 +739,12 @@ export const zoom = {
   // Enter sends unless the account set Enter to a new line: a message still in the box is sent with the Send button.
   // Sent means a new message from Bosun ("Me", or its name) with this text shows up in the chat, and (to everyone) not
   // marked private; otherwise this throws with a code (chatError) saying why.
-  async sendChat(page, text, { selfName = null, to = 'everyone' } = {}) {
-    await this.openChat(page);
+  async sendChat(page, text, { selfName = null, to = 'everyone', openTimeoutMs } = {}) {
+    await this.openChat(page, openTimeoutMs ? { timeoutMs: openTimeoutMs } : {});
     await this.recipient(page, to);
     const box = await chatBox(page);
     const before = await this.posted(page, text, selfName);
-    await box.fill(text, { timeout: 5000 });
+    await box.fill(text, { timeout: 5000 }).catch(async () => { throw await chatFailed(page, 'chat-unavailable', 'the Zoom chat box takes no text'); });
     await box.press('Enter', { timeout: 5000 });
     const left = async () => norm(await box.evaluate((e) => ('value' in e ? e.value : e.innerText))).trim(); // a read error throws
     for (let i = 0; i < 8 && await left(); i++) await page.waitForTimeout(150);
@@ -640,7 +753,7 @@ export const zoom = {
       const send = await firstVisible(button(page, SEND));
       if (send) await send.click({ timeout: 3000 }).catch(() => {});
       for (let i = 0; i < 8 && await left(); i++) await page.waitForTimeout(150);
-      if (await left()) throw chatError('not-sent', 'the Zoom chat message was not sent (still in the chat box)');
+      if (await left()) throw await chatFailed(page, 'not-sent', 'the Zoom chat message was not sent (still in the chat box)');
     }
     for (let i = 0; i < 40; i++) {
       const now = await this.posted(page, text, selfName);
@@ -650,7 +763,7 @@ export const zoom = {
       }
       await page.waitForTimeout(250);
     }
-    throw chatError('not-confirmed', 'the Zoom chat message did not show up in the chat as sent by Bosun');
+    throw await chatFailed(page, 'not-confirmed', 'the Zoom chat message did not show up in the chat as sent by Bosun');
   },
 
   // Bosun's own chat messages reading exactly `text` (sender "Me"/"You" or selfName; texts compared as norm() does),
@@ -791,4 +904,4 @@ const ZOOM_SPEAKERS = {
   activeName: '.video-avatar__avatar-footer, [class*="avatar-footer"], [class*="avatar-name"]',
 };
 
-export const _test = { TEXT, LABEL, norm, EVERYONE, HOSTS, TO_GROUP };
+export const _test = { uiLabel, TEXT, LABEL, norm, EVERYONE, HOSTS, TO_GROUP };

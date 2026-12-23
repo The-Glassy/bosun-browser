@@ -160,7 +160,9 @@ const sleep = (ms, signal) => new Promise((r) => {
   const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); r(); }, ms);
   signal?.addEventListener('abort', onAbort, { once: true });
 });
-const oneLine = (e) => String(e?.message || e).split('\n')[0].slice(0, 300);
+const oneLine = (e, max = 300) => String(e?.message || e).split('\n')[0].slice(0, max);
+// Codes of a failed chat post that say the chat itself didn't work (not who may be written to): kept as chat_error.
+const CHAT_BROKEN = ['chat-unavailable', 'not-sent', 'not-confirmed'];
 const deferred = () => { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; };
 
 // Recordings older than `days` (by modification time) are deleted, except those still being written.
@@ -545,7 +547,7 @@ export class Meetings {
       m.participants = await platform.participants(p);
       if (m.participants > 1) m.othersSeen = true;
       // A chat that won't open (turned off by the host) is no reason to leave; the announcement then says why it failed.
-      await platform.openChat(p).catch((e) => { m.chatError = oneLine(e); });
+      await platform.openChat(p).catch((e) => { m.chatError = oneLine(e, 500); });
       await platform.watchChat(p, m.chatKey);
       // Signed in, the call shows the account's name, which people then use (addressed): Meet's own tile says it.
       if (!m.info.selfName && m.info.joinedAs === 'account' && platform.selfName) m.info.selfName = await platform.selfName(p);
@@ -1540,7 +1542,8 @@ export class Meetings {
     m.pendingOwn.push(sent);
     if (m.pendingOwn.length > 50) m.pendingOwn.shift();
     // The chat already failed to open once (at the join): a short second try, so the recording is not held up long.
-    await m.platform.sendChat(page, text, { selfName: m.info.selfName || m.name, names: [m.name], to, ...(m.chatError ? { openTimeoutMs: 5000 } : {}) });
+    await m.platform.sendChat(page, text, { selfName: m.info.selfName || m.name, names: [m.name], to, ...(m.chatError ? { openTimeoutMs: 5000 } : {}) })
+      .catch((e) => { if (CHAT_BROKEN.includes(e?.code)) m.chatError = oneLine(e, 500); throw e; });
     m.chatError = null; // the chat works after all
   }
 
